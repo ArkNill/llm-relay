@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import struct
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -729,6 +730,38 @@ def test_quota_thinning_branches(conn, home, tmp_path):
     assert run(1319.0, 0.485) == 0  # 299 s after the newest row
     assert run(1320.0, 0.485) == 1  # 300 s after it
     assert _quota(conn) == [("gemini-5h", 1000.0, 0.5), ("gemini-5h", 1020.0, 0.49), ("gemini-5h", 1320.0, 0.485)]
+
+
+def _float4(value):
+    return struct.unpack("f", struct.pack("f", value))[0]
+
+
+def test_quota_value_that_went_through_float4_counts_as_unchanged():
+    stored = _float4(0.24075094)
+    assert stored != 0.24075094  # what PostgreSQL REAL gives back
+    latest = {"ts": 1000.0, "remaining_fraction": stored}
+    assert ingest.quota_due({"remaining_fraction": 0.24075094}, latest, 1300.0) is False
+    assert ingest.quota_due({"remaining_fraction": 0.24075094}, latest, 1000.0 + 86400) is False
+    # The other branches stay: a small real change after 300 s, a big one at once, none for an old snapshot.
+    assert ingest.quota_due({"remaining_fraction": 0.24075094 + 0.004}, latest, 1299.0) is False
+    assert ingest.quota_due({"remaining_fraction": 0.24075094 + 0.004}, latest, 1300.0) is True
+    assert ingest.quota_due({"remaining_fraction": 0.25075094}, latest, 1001.0) is True
+    assert ingest.quota_due({"remaining_fraction": 0.5}, latest, 1000.0) is False
+    assert ingest.quota_due({"remaining_fraction": 0.5}, {"ts": 1000.0, "remaining_fraction": None}, 1001.0)
+
+
+def test_quota_float4_row_is_not_rewritten_every_300_seconds(conn, home, tmp_path):
+    conn.execute("INSERT INTO provider_quota (ts, provider, bucket_id, remaining_fraction) VALUES (?, ?, ?, ?)",
+                 (1000.0, PROVIDER, "gemini-5h", _float4(0.24075094)))
+    conn.commit()
+
+    def run(ts, fraction):
+        path = _write_snapshot(tmp_path, ts=ts, quota={"gemini-5h": {"remaining_fraction": fraction}})
+        return _pass(conn, home, quota=True, quota_path=path)["quota_rows"]
+
+    assert run(1300.0, 0.24075094) == 0
+    assert run(5000.0, 0.24075094) == 0
+    assert run(5000.0 + 300, 0.24075094 + 0.004) == 1  # a change of 0.004, 300 s on: written as before
 
 
 def test_quota_thinning_compares_with_relay_rows_too(conn, home, tmp_path, monkeypatch):

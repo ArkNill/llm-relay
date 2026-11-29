@@ -106,6 +106,10 @@ KNOWN_KEYS = frozenset({"step_index", "created_at"} | set(_TEXT_KEYS) | set(_INT
 QUOTA_MIN_CHANGE = 0.01
 QUOTA_REFRESH_SECONDS = 300.0
 _FLOAT_SLACK = 1e-9  # 0.25 - 0.24 must count as a change of 0.01
+# Closer than this = the same fraction: PostgreSQL keeps remaining_fraction as REAL (float4), so
+# 0.24075094 comes back as 0.2407509386...; exact equality would rewrite an unchanged bucket every
+# QUOTA_REFRESH_SECONDS. float4 is good to about 6e-8 here, the smallest real change is far larger.
+QUOTA_SAME_VALUE = 1e-6
 _QUOTA_WINDOWS = frozenset({"5h", "weekly"})
 
 # Counter names in report order. The first group is written rows, the second signals worth a look.
@@ -392,7 +396,8 @@ def quota_due(bucket: Dict[str, Any], latest: Optional[Dict[str, Any]], snapshot
     """Whether a snapshot bucket is worth a row, given the newest stored row of that bucket (or None).
 
     No row yet: yes. The newest row is as new as the snapshot or newer: no (a
-    snapshot read again, or a relay row written later). The same fraction: no.
+    snapshot read again, or a relay row written later). The same fraction (within
+    ``QUOTA_SAME_VALUE``, for a value that went through PostgreSQL's float4): no.
     A change of at least ``QUOTA_MIN_CHANGE``: yes. A smaller change: only when
     the newest row is ``QUOTA_REFRESH_SECONDS`` older than the snapshot.
     """
@@ -403,7 +408,7 @@ def quota_due(bucket: Dict[str, Any], latest: Optional[Dict[str, Any]], snapshot
         return False
     previous = latest.get("remaining_fraction")
     current = bucket["remaining_fraction"]
-    if previous == current:
+    if previous is not None and abs(current - previous) < QUOTA_SAME_VALUE:
         return False
     if previous is None or abs(current - previous) >= QUOTA_MIN_CHANGE - _FLOAT_SLACK:
         return True
