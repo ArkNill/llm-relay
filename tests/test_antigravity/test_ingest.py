@@ -430,7 +430,7 @@ def test_bodies_with_nul_lone_surrogates_and_invalid_utf8_are_stored(conn, home)
 def test_dry_run_counts_what_it_would_write_and_writes_nothing(conn, home, tmp_path):
     _write_transcript(home, SID_A, SIX_TYPES)
     _make_summaries(home, [_summary_row(SID_A), _summary_row(SID_B)])
-    snapshot = _write_snapshot(tmp_path, ts=1000.0)
+    snapshot = _write_snapshot(tmp_path, ts=1795900000.0)
     counters = ingest.run_pass(conn, home, dry_run=True, quota_path=snapshot)
     assert (counters["steps_inserted"], counters["sessions_written"], counters["quota_rows"]) == (6, 2, 3)
     for table in store.TRANSCRIPT_TABLES + ("provider_quota",):
@@ -790,6 +790,8 @@ def test_summaries_state_is_not_kept_after_a_failed_read(conn, home):
 
 # ── Quota snapshot ──
 
+Q0 = 1795900000.0  # 2026-11-28T21:06:40Z: snapshot times must be plausible (QUOTA_TS_MIN .. now + 300 s)
+
 
 def _write_snapshot(directory, ts, quota=None, **top):
     snapshot = {"schema": 1, "ts": ts, "conversation_id": None, "version": "0.0.0-test",
@@ -830,7 +832,7 @@ def test_quota_snapshot_rows_map_buckets_and_take_the_snapshot_time(conn, home, 
 
 def test_quota_thinning_branches(conn, home, tmp_path):
     def snap(ts, fraction):
-        return _write_snapshot(tmp_path, ts=ts, quota={"gemini-5h": {"remaining_fraction": fraction}})
+        return _write_snapshot(tmp_path, ts=Q0 + ts, quota={"gemini-5h": {"remaining_fraction": fraction}})
 
     def run(ts, fraction):
         return _pass(conn, home, quota=True, quota_path=snap(ts, fraction))["quota_rows"]
@@ -843,7 +845,8 @@ def test_quota_thinning_branches(conn, home, tmp_path):
     assert run(1030.0, 0.485) == 0  # a smaller change, 10 s later
     assert run(1319.0, 0.485) == 0  # 299 s after the newest row
     assert run(1320.0, 0.485) == 1  # 300 s after it
-    assert _quota(conn) == [("gemini-5h", 1000.0, 0.5), ("gemini-5h", 1020.0, 0.49), ("gemini-5h", 1320.0, 0.485)]
+    assert _quota(conn) == [("gemini-5h", Q0 + 1000.0, 0.5), ("gemini-5h", Q0 + 1020.0, 0.49),
+                            ("gemini-5h", Q0 + 1320.0, 0.485)]
 
 
 def _float4(value):
@@ -866,11 +869,11 @@ def test_quota_value_that_went_through_float4_counts_as_unchanged():
 
 def test_quota_float4_row_is_not_rewritten_every_300_seconds(conn, home, tmp_path):
     conn.execute("INSERT INTO provider_quota (ts, provider, bucket_id, remaining_fraction) VALUES (?, ?, ?, ?)",
-                 (1000.0, PROVIDER, "gemini-5h", _float4(0.24075094)))
+                 (Q0 + 1000.0, PROVIDER, "gemini-5h", _float4(0.24075094)))
     conn.commit()
 
     def run(ts, fraction):
-        path = _write_snapshot(tmp_path, ts=ts, quota={"gemini-5h": {"remaining_fraction": fraction}})
+        path = _write_snapshot(tmp_path, ts=Q0 + ts, quota={"gemini-5h": {"remaining_fraction": fraction}})
         return _pass(conn, home, quota=True, quota_path=path)["quota_rows"]
 
     assert run(1300.0, 0.24075094) == 0
@@ -879,10 +882,10 @@ def test_quota_float4_row_is_not_rewritten_every_300_seconds(conn, home, tmp_pat
 
 
 def test_quota_thinning_compares_with_relay_rows_too(conn, home, tmp_path, monkeypatch):
-    monkeypatch.setattr(db, "_ts_now", lambda: 5000.0)
+    monkeypatch.setattr(db, "_ts_now", lambda: Q0 + 5000.0)
     store.log_quota(conn, provider=PROVIDER, buckets=[{"bucket_id": "gemini-5h", "group_name": "g",
                                                        "display_name": "d", "remaining_fraction": 0.3}])
-    stale = _write_snapshot(tmp_path, ts=4000.0, quota={"gemini-5h": {"remaining_fraction": 0.9}})
+    stale = _write_snapshot(tmp_path, ts=Q0 + 4000.0, quota={"gemini-5h": {"remaining_fraction": 0.9}})
     assert _pass(conn, home, quota=True, quota_path=stale)["quota_rows"] == 0
 
 
@@ -907,8 +910,64 @@ def test_missing_quota_snapshot_is_silent(conn, home, tmp_path, caplog, monkeypa
     with caplog.at_level("WARNING", logger="llm-relay.agy-ingest"):
         counters = _pass(conn, home, quota=True)
     assert (counters["quota_errors"], counters["quota_rows"]) == (0, 0) and caplog.records == []
-    monkeypatch.setenv("LLM_RELAY_AGY_QUOTA_SNAPSHOT", str(_write_snapshot(tmp_path, ts=10.0)))
+    monkeypatch.setenv("LLM_RELAY_AGY_QUOTA_SNAPSHOT", str(_write_snapshot(tmp_path, ts=Q0 + 10.0)))
     assert _pass(conn, home, quota=True)["quota_rows"] == 3  # the env path is the default
+
+
+def test_snapshot_ts_out_of_range_is_not_used(conn, home, tmp_path, caplog):
+    now = time.time()
+    for ts in (ingest.QUOTA_TS_MIN - 1, now * 1000, now + ingest.QUOTA_TS_AHEAD_SECONDS + 60):
+        path = _write_snapshot(tmp_path, ts=ts)
+        with caplog.at_level("WARNING", logger="llm-relay.agy-ingest"):
+            counters = _pass(conn, home, quota=True, quota_path=path)
+        assert (counters["quota_errors"], counters["quota_rows"]) == (1, 0), ts
+    assert caplog.text.count("quota snapshot not used (ts out of range)") == 3
+    assert _quota(conn) == []
+    # The edges are accepted, and a normal snapshot afterwards is not blocked by anything.
+    assert ingest.read_quota_snapshot(_write_snapshot(tmp_path, ts=ingest.QUOTA_TS_MIN))[1] is None
+    assert ingest.read_quota_snapshot(_write_snapshot(tmp_path, ts=now + 290), now=now)[1] is None
+    assert _pass(conn, home, quota=True, quota_path=_write_snapshot(tmp_path, ts=now))["quota_rows"] == 3
+
+
+def test_quota_bucket_ids_with_nul_or_surrogates_match_their_stored_row(conn, home, tmp_path):
+    def run(ts, fraction):
+        quota = {"odd" + NUL + "-5h": {"remaining_fraction": fraction},
+                 "x" + LONE_SURROGATE + "-weekly": {"remaining_fraction": fraction}}
+        return _pass(conn, home, quota=True, quota_path=_write_snapshot(tmp_path, ts=Q0 + ts, quota=quota))
+
+    assert run(0, 0.5)["quota_rows"] == 2
+    assert run(400, 0.5)["quota_rows"] == 0  # the same fraction: found by the stored id, not written again
+    assert run(800, 0.3)["quota_rows"] == 2
+    ids = sorted({row[0] for row in _quota(conn)})
+    assert ids == sorted(["odd" + REPLACEMENT + "-5h", "x" + REPLACEMENT + "-weekly"])
+    assert len(_quota(conn)) == 4
+
+
+def test_quota_database_failures_end_the_step_not_the_pass(conn, home, tmp_path, monkeypatch, caplog):
+    path = _write_snapshot(tmp_path, ts=Q0)
+    _write_transcript(home, SID_A, SIX_TYPES[:1])
+
+    def boom(*args, **kwargs):
+        raise sqlite3.OperationalError("synthetic: " + "합성")
+
+    for name in ("tables_present", "get_latest_quota"):
+        with monkeypatch.context() as patch:
+            patch.setattr(store, name, boom)
+            with caplog.at_level("WARNING", logger="llm-relay.agy-ingest"):
+                counters = _pass(conn, home, quota=True, quota_path=path)
+        assert (counters["errors"], counters["quota_rows"]) == (1, 0), name
+        assert "elapsed_s" in counters and counters["files"] == 1
+    assert "(OperationalError)" in caplog.text and "합성" not in caplog.text and "synthetic" not in caplog.text
+
+
+def test_read_summaries_without_a_temporary_directory(home, monkeypatch):
+    path = _make_summaries(home, [_summary_row(SID_A)])
+
+    def no_space(*args, **kwargs):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(ingest.tempfile, "mkdtemp", no_space)
+    assert ingest.read_summaries(path) == (None, "OSError")
 
 
 # ── CLI ──

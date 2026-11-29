@@ -119,6 +119,10 @@ _FLOAT_SLACK = 1e-9  # 0.25 - 0.24 must count as a change of 0.01
 # 0.24075094 comes back as 0.2407509386...; exact equality would rewrite an unchanged bucket every
 # QUOTA_REFRESH_SECONDS. float4 is good to about 6e-8 here, the smallest real change is far larger.
 QUOTA_SAME_VALUE = 1e-6
+# A snapshot ts outside [QUOTA_TS_MIN, now + QUOTA_TS_AHEAD_SECONDS] is not believed: one row stamped in
+# milliseconds (or far ahead) would leave every later, correct snapshot "older than the newest row".
+QUOTA_TS_MIN = 1577836800.0  # 2020-01-01T00:00:00Z
+QUOTA_TS_AHEAD_SECONDS = 300.0
 _QUOTA_WINDOWS = frozenset({"5h", "weekly"})
 
 # Counter names in report order. The first group is written rows, the second signals worth a look.
@@ -330,7 +334,10 @@ def read_summaries(path: Path) -> Tuple[Optional[List[Dict[str, Any]]], Optional
         size = _file_key(name)
         if size is not None and size[0] > SUMMARIES_MAX_BYTES:
             return None, "too large"
-    workdir = tempfile.mkdtemp(prefix="llm-relay-agy-summaries-")
+    try:
+        workdir = tempfile.mkdtemp(prefix="llm-relay-agy-summaries-")
+    except Exception as exc:  # no usable temporary directory (full, unwritable, TMPDIR gone)
+        return None, type(exc).__name__
     try:
         copy = os.path.join(workdir, SUMMARIES_DB)
         try:
@@ -364,11 +371,12 @@ def read_summaries(path: Path) -> Tuple[Optional[List[Dict[str, Any]]], Optional
     return [dict(zip(names, row)) for row in fetched], None
 
 
-def read_quota_snapshot(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+def read_quota_snapshot(path: Path, now: Optional[float] = None) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
     """``(snapshot, None)``, ``(None, None)`` when there is no file, or ``(None, reason)``. Never raises.
 
-    Only ``schema`` (must be 1), ``ts`` (epoch seconds) and ``quota`` (an object)
-    are looked at.
+    Only ``schema`` (must be 1), ``ts`` (epoch seconds, from ``QUOTA_TS_MIN`` to
+    ``now`` + ``QUOTA_TS_AHEAD_SECONDS``; ``now`` defaults to the current time)
+    and ``quota`` (an object) are looked at.
     """
     try:
         with open(str(path), "rb") as handle:
@@ -387,6 +395,8 @@ def read_quota_snapshot(path: Path) -> Tuple[Optional[Dict[str, Any]], Optional[
         return None, "schema is not 1"
     if not _is_number(snapshot.get("ts")):
         return None, "ts is not a number"
+    if not QUOTA_TS_MIN <= snapshot["ts"] <= (time.time() if now is None else now) + QUOTA_TS_AHEAD_SECONDS:
+        return None, "ts out of range"
     if not isinstance(snapshot.get("quota"), dict):
         return None, "quota is not an object"
     return snapshot, None
@@ -667,7 +677,14 @@ def _ingest_summaries(conn: Any, root: Path, sessions: Optional[Set[str]], known
 def _ingest_quota(conn: Any, path: Path, counters: Dict[str, Any], *, dry_run: bool) -> None:
     if not os.path.exists(str(path)):
         return  # no status line script running: nothing to say
-    if not store.tables_present(conn, ("provider_quota",)).get("provider_quota"):
+    try:
+        present = store.tables_present(conn, ("provider_quota",)).get("provider_quota")
+    except Exception as exc:
+        _rollback(conn)
+        counters["errors"] += 1
+        logger.warning("checking for the provider_quota table failed (%s)", type(exc).__name__)
+        return
+    if not present:
         logger.debug("no provider_quota table: quota snapshot not recorded")
         return
     snapshot, reason = read_quota_snapshot(path)
@@ -677,9 +694,16 @@ def _ingest_quota(conn: Any, path: Path, counters: Dict[str, Any], *, dry_run: b
             logger.warning("quota snapshot not used (%s)", reason)
         return
     snapshot_ts = float(snapshot["ts"])
-    latest = {row["bucket_id"]: row for row in store.get_latest_quota(conn, PROVIDER)}
-    due = [store.strip_nul(bucket) for bucket in quota_buckets(snapshot)
-           if quota_due(bucket, latest.get(bucket["bucket_id"]), snapshot_ts)]
+    try:
+        latest = {row["bucket_id"]: row for row in store.get_latest_quota(conn, PROVIDER)}
+    except Exception as exc:
+        _rollback(conn)
+        counters["errors"] += 1
+        logger.warning("reading the newest quota rows failed (%s)", type(exc).__name__)
+        return
+    # Looked up by the id as it is stored: a key with NUL or a lone surrogate must match its own row.
+    buckets = [store.strip_nul(bucket) for bucket in quota_buckets(snapshot)]
+    due = [bucket for bucket in buckets if quota_due(bucket, latest.get(bucket["bucket_id"]), snapshot_ts)]
     if not due:
         return
     if dry_run:
