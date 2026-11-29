@@ -955,3 +955,98 @@ def test_ingest_has_no_module_level_import_of_proxy_db():
     names = [node.module or "" for node in tree.body if isinstance(node, ast.ImportFrom)]
     names += [alias.name for node in tree.body if isinstance(node, ast.Import) for alias in node.names]
     assert names and not [name for name in names if "proxy" in name]
+
+
+# ── Review additions (2026-11-29): each pins a behaviour a seeded defect slipped past ──
+
+
+def test_summaries_state_is_not_kept_after_a_failed_metadata_write(conn, home, monkeypatch):
+    _make_summaries(home, [_summary_row(SID_A)])
+    real_upsert = store.upsert_transcript_session
+
+    def failing(connection, **kwargs):
+        if "meta_sha256" in kwargs["values"]:
+            raise sqlite3.OperationalError("synthetic")
+        return real_upsert(connection, **kwargs)
+
+    state = {}
+    monkeypatch.setattr(store, "upsert_transcript_session", failing)
+    assert _pass(conn, home, summaries=True, state=state)["errors"] == 1
+    monkeypatch.setattr(store, "upsert_transcript_session", real_upsert)
+    retry = _pass(conn, home, summaries=True, state=state)  # the list did not change, the write must be retried
+    assert (retry["summaries_skipped"], retry["sessions_written"], retry["errors"]) == (0, 1, 0)
+
+
+def test_summaries_state_notices_a_change_that_is_only_in_the_wal(conn, home, private_tmp):
+    path = _make_wal_summaries(home, [SID_A])
+    writer = sqlite3.connect(str(path))
+    try:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        state = {}
+        assert _pass(conn, home, summaries=True, state=state)["sessions_written"] == 1
+        main_key = (path.stat().st_size, path.stat().st_mtime_ns)
+        writer.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)", (SID_SUB, "하위", SID_A))
+        writer.commit()
+        assert (path.stat().st_size, path.stat().st_mtime_ns) == main_key  # only the -wal moved
+        again = _pass(conn, home, summaries=True, state=state)
+        assert (again["summaries_skipped"], again["sessions_written"]) == (0, 1)
+    finally:
+        writer.close()
+
+
+def test_watch_waits_the_interval_after_a_failed_pass_too(monkeypatch):
+    import signal
+    import threading
+
+    monkeypatch.setattr(ingest, "MIN_WATCH_SECONDS", 0.0)
+    events = []
+
+    class RecordingEvent(threading.Event):
+        def wait(self, timeout=None):
+            events.append(("wait", timeout))
+            return super().wait(0)
+
+    def one_pass(args, should_stop=None, state=None):
+        events.append("pass")
+        if events.count("pass") == 1:
+            raise RuntimeError("synthetic")
+        os.kill(os.getpid(), signal.SIGTERM)
+        return [], ingest.new_counters()
+
+    monkeypatch.setattr(ingest.threading, "Event", RecordingEvent)
+    monkeypatch.setattr(ingest, "_one_pass", one_pass)
+    assert ingest.main(["--watch", "0.01", "-q"]) == 0
+    assert events[:3] == ["pass", ("wait", 0.01), "pass"]  # no busy retry after a failure
+
+
+def test_cursor_is_the_stat_taken_before_reading_a_file_that_grows_meanwhile(conn, home, monkeypatch):
+    path = _write_transcript(home, SID_A, SIX_TYPES[:2])
+    before = path.stat().st_size
+    real_read = ingest._read_bytes
+
+    def growing(target):
+        with open(target, "ab") as handle:  # agy appends while the collector reads
+            handle.write(SIX_TYPES[2] + b"\n")
+        _MTIME[0] += 10 ** 9
+        os.utime(target, ns=(_MTIME[0], _MTIME[0]))
+        return real_read(target)
+
+    monkeypatch.setattr(ingest, "_read_bytes", growing)
+    assert _pass(conn, home)["steps_inserted"] == 3
+    assert _rows(conn, "provider_transcript_sessions")[0]["file_size"] == before
+    monkeypatch.setattr(ingest, "_read_bytes", real_read)
+    again = _pass(conn, home)  # the stored cursor is older than the file: read again, nothing new
+    assert (again["files_changed"], _write_count(again)) == (1, 1)  # only the cursor moves
+    assert _rows(conn, "provider_transcript_sessions")[0]["file_size"] == path.stat().st_size
+
+
+@pytest.mark.parametrize("name", ingest.WARNING_COUNTERS)
+def test_quiet_never_hides_a_warning_counter(name):
+    assert ingest.is_quiet(ingest.new_counters())
+    assert not ingest.is_quiet(dict(ingest.new_counters(), **{name: 1}))
+
+
+def test_main_quiet_still_prints_a_pass_with_errors(cli_db, home, monkeypatch, capsys):
+    monkeypatch.setattr(ingest, "run_pass", lambda *a, **k: dict(ingest.new_counters(), errors=1))
+    assert ingest.main(["--root", str(home), "-q"]) == 1
+    assert "errors=1" in capsys.readouterr().out
