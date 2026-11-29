@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 
 import pytest
 
@@ -249,6 +250,206 @@ def test_old_schema_prints_one_line_and_exits_1(tmp_path, monkeypatch, capsys, a
         assert captured.err.count("\n") == 1 and hint in captured.err
         assert "run docs/migrate-provider-columns.py" in captured.err
         # The older commands keep working on that store.
+        assert report.main(["quota"]) == 0
+    finally:
+        sqlite3.Connection.close(connection)
+
+
+# ── 2026-11 transcript collector tables: transcripts, transcript, usage ──
+
+SID_A = "aaaaaaaa-1111-4000-8000-000000000001"
+SID_A2 = "aaaaaaaa-2222-4000-8000-000000000002"  # shares the first 8 characters with SID_A
+SID_B = "bbbbbbbb-3333-4000-8000-000000000003"
+SID_C = "cccccccc-4444-4000-8000-000000000004"  # summary row only, no steps
+
+
+def _at(day, hour, minute=0):
+    return datetime(2026, 11, day, hour, minute).timestamp()
+
+
+def _step(index, ts, step_type, **fields):
+    step = {"step_index": index, "ts": ts, "source": "MODEL", "step_type": step_type, "status": "DONE",
+            "line_sha256": "{:064x}".format(index)}
+    step.update(fields)
+    return step
+
+
+def _session(conn, sid, steps, **meta):
+    store.write_transcript_steps(conn, provider=PROVIDER, session_id=sid, inserts=steps, updates=[],
+                                 ingested_at=_at(29, 12))
+    values = dict(meta)
+    if steps:
+        values.update({"steps": len(steps), "first_step_ts": min(s["ts"] for s in steps),
+                       "last_step_ts": max(s["ts"] for s in steps)})
+    store.upsert_transcript_session(conn, provider=PROVIDER, session_id=sid, values=values, now=_at(29, 12))
+
+
+def _transcript_data(conn):
+    _session(conn, SID_A, [
+        _step(0, _at(28, 23, 30), "USER_INPUT", source="USER_EXPLICIT", content="please list the files " + "w" * 80),
+        _step(1, _at(28, 23, 31), "PLANNER_RESPONSE", model="gemini-4-carbon-high", input_tokens=1000,
+              cache_read=500, output_tokens=40, thinking="first I look " + "t" * 50,
+              tool_calls=[{"name": "list_dir", "args": {"path": "/synthetic/" + "p" * 300}}]),
+        _step(2, _at(28, 23, 32), "GENERIC", source="SYSTEM", content="file_a\nfile_b"),
+        _step(3, _at(29, 9, 0), "CHECKPOINT", source="SYSTEM", content="summary of the work",
+              input_tokens=3000, cache_read=0, output_tokens=200),
+        _step(4, _at(29, 9, 1), "PLANNER_RESPONSE", model="gemini-4-flash", input_tokens=800, cache_read=2400,
+              output_tokens=60, content="done"),
+        _step(5, _at(29, 9, 2), "ERROR_MESSAGE", source="SYSTEM", status="ERROR", error="synthetic failure"),
+    ])
+    _session(conn, SID_B, [
+        _step(0, _at(29, 10, 0), "USER_INPUT", source="USER_EXPLICIT", content="sub task"),
+        _step(1, _at(29, 10, 1), "PLANNER_RESPONSE", model="gemini-4-carbon-high", input_tokens=100,
+              cache_read=None, output_tokens=5, content="ok"),
+    ], parent_session_id=SID_A, nesting_depth=1, title="Sub agent work")
+    _session(conn, SID_A2, [
+        _step(0, _at(20, 8, 0), "PLANNER_RESPONSE", model="gemini-4-carbon-high", input_tokens=50,
+              cache_read=10, output_tokens=1),
+    ], title="Old conversation")
+    _session(conn, SID_C, [], title="No file yet")
+
+
+def test_transcripts_lists_conversations_newest_last_step_first(conn):
+    _transcript_data(conn)
+    rows = report.transcripts(conn)
+    assert [r["session_id"] for r in rows] == [SID_B, SID_A, SID_A2, SID_C]  # no steps = last
+    b, a = rows[0], rows[1]
+    assert b["parent_session_id"] == SID_A and b["title"] == "Sub agent work" and b["peak_context"] == 100
+    assert a["model"] == "gemini-4-flash"  # the last model call, not the compaction after it
+    assert (a["steps"], a["calls"], a["peak_context"], a["output_tokens"]) == (6, 3, 3200, 300)
+    assert a["parent_session_id"] is None
+    assert a["title"] == ("please list the files " + "w" * 80)[:60]  # no title: the first USER_INPUT
+    assert rows[3]["steps"] == 0 and rows[3]["model"] is None and rows[3]["last"] == ""
+    assert [r["session_id"] for r in report.transcripts(conn, 2)] == [SID_B, SID_A]
+
+
+def test_match_sessions_by_id_or_prefix_of_eight(conn):
+    _transcript_data(conn)
+    assert report.match_sessions(conn, SID_B) == [SID_B]
+    assert report.match_sessions(conn, SID_B[:8]) == [SID_B]
+    assert report.match_sessions(conn, SID_C[:9]) == [SID_C]  # a session row without steps counts
+    assert report.match_sessions(conn, "aaaaaaaa") == [SID_A, SID_A2]
+    assert report.match_sessions(conn, SID_A[:13]) == [SID_A]
+    assert report.match_sessions(conn, SID_B[:7]) == []  # too short for a prefix
+    assert report.match_sessions(conn, "zzzzzzzz") == [] and report.match_sessions(conn, "  ") == []
+
+
+def test_match_sessions_accepts_a_short_whole_id(conn):
+    _session(conn, "s1", [_step(0, _at(29, 9), "USER_INPUT", content="hi")])
+    assert report.match_sessions(conn, "s1") == ["s1"]
+
+
+def test_transcript_lines_in_step_order(conn):
+    _transcript_data(conn)
+    lines = report.transcript(conn, SID_A, width=20)
+    assert lines[0] == "=== {} · 6 steps".format(SID_A)
+    heads = [line for line in lines if line.startswith("#")]
+    assert [h.split()[0] for h in heads] == ["#0", "#1", "#2", "#3", "#4", "#5"]
+    assert heads[0].endswith("USER_INPUT/DONE")
+    assert heads[1].endswith("PLANNER_RESPONSE/DONE  gemini-4-carbon-high in=1000 cache=500 out=40")
+    assert heads[3].endswith("CHECKPOINT/DONE  (compaction) in=3000 cache=0 out=200")
+    assert heads[5].endswith("ERROR_MESSAGE/ERROR")
+    at = lines.index(heads[0])
+    assert lines[at + 1] == "    please list the file …"  # --width (20) applies to the body
+    tool = next(line for line in lines if "[tool list_dir]" in line)
+    assert tool.endswith(" …") and len(tool) < 60  # arguments cut too
+    assert "    file_a file_b" in lines  # one line per body
+    assert "    [error] synthetic failure" in lines
+    assert not any("(thinking)" in line for line in lines)
+    with_thinking = report.transcript(conn, SID_A, width=0, thinking=True)
+    thinking_at = next(i for i, line in enumerate(with_thinking) if "(thinking) first I look" in line)
+    assert with_thinking[thinking_at - 1].startswith("#1 ")
+    assert [line for line in with_thinking if "(thinking)" not in line] == report.transcript(conn, SID_A, width=0)
+    tool_all = next(line for line in with_thinking if "[tool list_dir]" in line)
+    assert len(tool_all) < 260  # width 0 keeps whole bodies but still cuts tool arguments at 200
+    assert report.transcript(conn, SID_C) == [] and report.transcript(conn, "missing") == []
+
+
+def test_transcript_header_names_the_parent_and_title(conn):
+    _transcript_data(conn)
+    assert report.transcript(conn, SID_B)[0] == "=== {} · 2 steps · sub of {} · Sub agent work".format(SID_B, SID_A)
+
+
+def test_usage_by_local_day_and_model_with_compaction(conn):
+    _transcript_data(conn)
+    rows = report.usage(conn, days=7, now=_at(29, 12))
+    assert [(r["date"], r["key"]) for r in rows] == [
+        ("2026-11-28", "gemini-4-carbon-high"),
+        ("2026-11-29", "(compaction)"), ("2026-11-29", "gemini-4-carbon-high"), ("2026-11-29", "gemini-4-flash")]
+    by = {(r["date"], r["key"]): r for r in rows}
+    assert by[("2026-11-28", "gemini-4-carbon-high")] == {"date": "2026-11-28", "key": "gemini-4-carbon-high",
+                                                          "calls": 1, "input_tokens": 1000, "cache_read": 500,
+                                                          "output_tokens": 40}
+    assert by[("2026-11-29", "(compaction)")]["output_tokens"] == 200
+    assert by[("2026-11-29", "gemini-4-carbon-high")]["cache_read"] == 0  # NULL counts as 0
+    assert report.usage_total(rows) == {"calls": 4, "input_tokens": 4900, "cache_read": 2900, "output_tokens": 305}
+    # days=1 = since local midnight today; the 11-20 row is outside both windows.
+    assert {r["date"] for r in report.usage(conn, days=1, now=_at(29, 12))} == {"2026-11-29"}
+    assert len(report.usage(conn, days=30, now=_at(29, 12))) == 5
+
+
+def test_usage_by_session(conn):
+    _transcript_data(conn)
+    rows = report.usage(conn, days=7, by="session", now=_at(29, 12))
+    assert [(r["date"], r["key"], r["calls"]) for r in rows] == [
+        ("2026-11-28", SID_A, 1), ("2026-11-29", SID_A, 2), ("2026-11-29", SID_B, 1)]
+    with pytest.raises(ValueError):
+        report.usage(conn, by="day")
+
+
+def test_main_transcript_commands(kept, capsys, monkeypatch):
+    _transcript_data(kept)
+    assert report.main(["transcripts", "-n", "2"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 2 and SID_B in out[0] and "sub of aaaaaaaa  Sub agent work" in out[0]
+    assert "steps=6" in out[1] and "calls=3" in out[1] and "peak_ctx=3200" in out[1] and "out=300" in out[1]
+    assert report.main(["transcript", SID_B[:8]]) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("=== " + SID_B) and "    ok" in out
+    assert report.main(["transcript", SID_A, "--thinking", "--width", "5"]) == 0
+    assert "(thinking) first …" in capsys.readouterr().out
+    monkeypatch.setattr(report.time, "time", lambda: _at(29, 12))
+    assert report.main(["usage"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 5 and "(compaction)" in out[1]
+    assert out[-1].startswith("total") and "calls=4" in out[-1] and out[-1].endswith("out=305")
+    assert report.main(["usage", "--days", "1", "--by", "session"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert len(out) == 3 and SID_A in out[0] and SID_B in out[1]
+
+
+@pytest.mark.parametrize("argv, message", [
+    (["transcript", "aaaaaaaa"], "more than one"),
+    (["transcript", "aaaa"], "at least 8"),
+    (["transcript", "zzzzzzzz"], "no collected conversation"),
+    (["transcript", SID_C[:8]], "no collected steps"),
+])
+def test_main_transcript_cannot_pick_one_conversation(kept, capsys, argv, message):
+    _transcript_data(kept)
+    assert report.main(argv) == 1
+    captured = capsys.readouterr()
+    assert captured.out == "" and message in captured.err
+    if message == "more than one":
+        assert SID_A in captured.err and SID_A2 in captured.err
+
+
+def test_main_usage_on_empty_tables_prints_a_zero_total(kept, capsys):
+    assert report.main(["usage"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "total" + " " * 7 + " " * 36 + " calls=0     in=0           cache=0           out=0"]
+    assert report.main(["transcripts"]) == 0 and capsys.readouterr().out == ""
+
+
+@pytest.mark.parametrize("argv", [["transcripts"], ["transcript", SID_A], ["usage"], ["usage", "--by", "session"]])
+def test_missing_transcript_tables_print_one_line_and_exit_1(tmp_path, monkeypatch, capsys, argv):
+    connection = _old_schema(tmp_path / "old.sqlite")
+    monkeypatch.setattr(report, "_conn", lambda: connection)
+    try:
+        assert report.main(argv) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err.count("\n") == 1 and "provider_transcript_steps" in captured.err
+        assert "run docs/migrate-provider-tables.py" in captured.err
         assert report.main(["quota"]) == 0
     finally:
         sqlite3.Connection.close(connection)

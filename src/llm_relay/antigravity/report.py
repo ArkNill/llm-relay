@@ -6,11 +6,19 @@
     aux [-n N] [--type T]         generate calls stored without a turn row (checkpoint, web_search, ...)
     blobs [--kind K]              stored system prompts, tool lists and model / experiment snapshots
     blob SHA_PREFIX               the body of one stored blob as indented JSON
+    transcripts [-n N]            the last N conversations collected from agy's own transcript files
+    transcript SESSION [--width N] [--thinking]
+                                  the collected steps of one conversation (SESSION: id or a prefix of 8+)
+    usage [--days N] [--by K]     model calls and tokens per local day and model (or session)
 
-Nothing here writes. The data comes from the Antigravity relay (see ``app.py``).
+Nothing here writes. The data comes from the Antigravity relay (see ``app.py``),
+except ``transcripts``, ``transcript`` and ``usage``: they read only the
+``TRANSCRIPT_TABLES`` the collector fills (``llm_relay.antigravity.ingest``).
 ``aux``, ``blobs`` and ``blob`` read columns and a table added in 2026-11; on a
 store migrated before them they print one line pointing at
-``docs/migrate-provider-columns.py`` and exit 1.
+``docs/migrate-provider-columns.py`` and exit 1. The transcript commands do the
+same, pointing at ``docs/migrate-provider-tables.py``, when a transcript table
+is missing.
 
 SQL here never holds a literal ``?`` or ``%``: the PostgreSQL wrapper of
 ``llm_relay.proxy.db`` turns every ``?`` into ``%s``.
@@ -21,8 +29,9 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from datetime import datetime
-from typing import Any, Dict, Iterable, List, Optional
+import time
+from datetime import datetime, timedelta
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from llm_relay.antigravity import PROVIDER, store
 
@@ -257,6 +266,227 @@ def blob(conn: Any, sha_prefix: str, limit: int = 5) -> List[Dict[str, Any]]:
     return out
 
 
+# ── Transcript collector tables (provider_transcript_steps / provider_transcript_sessions) ──
+# Every statement below runs unchanged on SQLite and PostgreSQL: "?" parameters only, no date
+# functions (ts is an epoch float on SQLite and a datetime on PostgreSQL, so days are cut and
+# grouped in Python through store.ts_epoch), and no NULLS FIRST/LAST (the two order NULL apart).
+
+_TRANSCRIPT_HINT = "run docs/migrate-provider-tables.py"
+SESSION_PREFIX_MIN = 8  # shorter text must be a whole session id
+_TOOL_ARGS_WIDTH = 200  # characters of a tool call's JSON arguments kept by ``transcript``
+_TITLE_WIDTH = 60
+COMPACTION = "(compaction)"  # the model label of CHECKPOINT rows, whose model column is NULL
+NO_MODEL = "(none)"  # any other token-carrying row without a model
+
+
+def _require_transcripts(conn: Any) -> None:
+    present = store.tables_present(conn, store.TRANSCRIPT_TABLES)
+    missing = [table for table in store.TRANSCRIPT_TABLES if not present.get(table)]
+    if missing:
+        raise SchemaMissing("there is no {} table yet: {}".format(", ".join(missing), _TRANSCRIPT_HINT))
+
+
+def _flat(text: Any, width: int) -> str:
+    """``text`` on one line, cut at ``width`` characters (0 = all)."""
+    text = " ".join(str(text or "").split())
+    return text if width <= 0 or len(text) <= width else text[:width] + " …"
+
+
+def match_sessions(conn: Any, text: str) -> List[str]:
+    """Collected session ids that ``text`` names: the id itself, or every id it is a prefix of.
+
+    A prefix shorter than ``SESSION_PREFIX_MIN`` characters only matches the
+    whole id. Ids come from both transcript tables (a conversation can have a
+    session row without steps, and steps written before their session row).
+    """
+    _require_transcripts(conn)
+    text = text.strip()
+    if not text:
+        return []
+    found = set()
+    for table in store.TRANSCRIPT_TABLES:
+        # substr with parameters instead of LIKE 'x%': no literal % in the SQL (see the module docstring).
+        rows = conn.execute(
+            "SELECT DISTINCT session_id FROM {} WHERE provider = ? AND substr(session_id, 1, ?) = ?".format(table),
+            (PROVIDER, len(text), text),
+        ).fetchall()
+        found.update(dict(row)["session_id"] for row in rows)
+    if text in found:
+        return [text]
+    if len(text) < SESSION_PREFIX_MIN:
+        return []
+    return sorted(found)
+
+
+def transcripts(conn: Any, limit: int = 10) -> List[Dict[str, Any]]:
+    """The ``limit`` collected conversations with the newest last step first (those without steps last).
+
+    ``calls`` counts the steps with ``input_tokens`` (model calls and
+    compactions), ``peak_context`` is the largest ``input_tokens + cache_read``
+    of one step and ``output_tokens`` the sum (answer + thinking). ``title``
+    falls back to the first ``USER_INPUT`` of the conversation.
+    """
+    _require_transcripts(conn)
+    sessions = [dict(raw) for raw in conn.execute(
+        "SELECT session_id, parent_session_id, title, last_step_ts FROM provider_transcript_sessions"
+        " WHERE provider = ? ORDER BY CASE WHEN last_step_ts IS NULL THEN 1 ELSE 0 END, last_step_ts DESC, id DESC"
+        " LIMIT ?",
+        (PROVIDER, max(limit, 1)),
+    ).fetchall()]
+    if not sessions:
+        return []
+    ids = [row["session_id"] for row in sessions]
+    stats: Dict[str, Dict[str, Any]] = {}
+    for raw in conn.execute(
+        "SELECT session_id, COUNT(*) AS steps,"
+        " SUM(CASE WHEN input_tokens IS NOT NULL THEN 1 ELSE 0 END) AS calls,"
+        " MAX(CASE WHEN input_tokens IS NOT NULL THEN input_tokens + COALESCE(cache_read, 0) END) AS peak,"
+        " SUM(output_tokens) AS output FROM provider_transcript_steps"
+        " WHERE provider = ? AND session_id IN ({}) GROUP BY session_id".format(", ".join(["?"] * len(ids))),
+        tuple([PROVIDER] + ids),
+    ).fetchall():
+        row = dict(raw)
+        stats[row["session_id"]] = row
+    out = []
+    for session in sessions:
+        sid = session["session_id"]
+        stat = stats.get(sid) or {}
+        last_model = conn.execute(
+            "SELECT model FROM provider_transcript_steps WHERE provider = ? AND session_id = ?"
+            " AND model IS NOT NULL ORDER BY step_index DESC LIMIT 1",
+            (PROVIDER, sid),
+        ).fetchone()
+        title = session["title"]
+        if not title:
+            first = conn.execute(
+                "SELECT content FROM provider_transcript_steps WHERE provider = ? AND session_id = ?"
+                " AND step_type = ? ORDER BY step_index LIMIT 1",
+                (PROVIDER, sid, "USER_INPUT"),
+            ).fetchone()
+            title = dict(first)["content"] if first else None
+        out.append({
+            "session_id": sid,
+            "last": _when(session["last_step_ts"]),
+            "model": dict(last_model)["model"] if last_model else None,
+            "steps": int(stat.get("steps") or 0),
+            "calls": int(stat.get("calls") or 0),
+            "peak_context": int(stat.get("peak") or 0),
+            "output_tokens": int(stat.get("output") or 0),
+            "parent_session_id": session["parent_session_id"] or None,
+            "title": _flat(title, 0)[:_TITLE_WIDTH],
+        })
+    return out
+
+
+def _tool_call_text(call: Any, width: int) -> str:
+    if not isinstance(call, dict):
+        return "[tool ?]"
+    args = json.dumps(call.get("args"), ensure_ascii=False)
+    keep = _TOOL_ARGS_WIDTH if width <= 0 else min(width, _TOOL_ARGS_WIDTH)
+    return "[tool {}] {}".format(call.get("name"), _flat(args, keep))
+
+
+def transcript(conn: Any, session_id: str, width: int = 600, thinking: bool = False) -> List[str]:
+    """Readable lines for one collected conversation (``session_id`` exact), in step order.
+
+    Each step is a header ``#N when TYPE/STATUS`` (plus ``model in= cache= out=``
+    when the step carries tokens), then one line each for its thinking (only
+    with ``thinking``), body, tool calls, error and media. Body, thinking and
+    error are cut at ``width`` characters (0 = all) and put on one line; tool
+    arguments keep at most 200 characters.
+    """
+    _require_transcripts(conn)
+    rows = conn.execute(
+        "SELECT step_index, ts, step_type, status, model, input_tokens, cache_read, output_tokens,"
+        " content, thinking, error, tool_calls, media FROM provider_transcript_steps"
+        " WHERE provider = ? AND session_id = ? ORDER BY step_index, id",
+        (PROVIDER, session_id),
+    ).fetchall()
+    if not rows:
+        return []
+    lines: List[str] = []
+    meta = conn.execute(
+        "SELECT parent_session_id, title FROM provider_transcript_sessions WHERE provider = ? AND session_id = ?",
+        (PROVIDER, session_id),
+    ).fetchone()
+    header = "=== {} · {} steps".format(session_id, len(rows))
+    if meta:
+        meta = dict(meta)
+        if meta["parent_session_id"]:
+            header += " · sub of {}".format(meta["parent_session_id"])
+        if meta["title"]:
+            header += " · " + _flat(meta["title"], 0)
+    lines.append(header)
+    for raw in rows:
+        row = dict(raw)
+        head = "#{} {} {}/{}".format(row["step_index"], _when(row["ts"]), row["step_type"] or "?", row["status"] or "?")
+        if row["input_tokens"] is not None or row["output_tokens"] is not None:
+            label = row["model"] or (COMPACTION if row["step_type"] == "CHECKPOINT" else NO_MODEL)
+            head += "  {} in={} cache={} out={}".format(label, row["input_tokens"], row["cache_read"],
+                                                         row["output_tokens"])
+        lines.append(head)
+        if thinking and row["thinking"]:
+            lines.append("    (thinking) " + _flat(row["thinking"], width))
+        if row["content"]:
+            lines.append("    " + _flat(row["content"], width))
+        for call in _json(row["tool_calls"]) or []:
+            lines.append("    " + _tool_call_text(call, width))
+        if row["error"]:
+            lines.append("    [error] " + _flat(row["error"], width))
+        for item in _json(row["media"]) or []:
+            lines.append("    [media {}]".format(item.get("mime_type") if isinstance(item, dict) else "?"))
+    return lines
+
+
+def _day_start(now: float, days: int) -> float:
+    """Epoch of local midnight ``days - 1`` days before the day of ``now`` (days=1 = since today 00:00)."""
+    day = datetime.fromtimestamp(now).date() - timedelta(days=max(days, 1) - 1)
+    return datetime(day.year, day.month, day.day).timestamp()
+
+
+def usage(conn: Any, days: int = 7, by: str = "model", now: Optional[float] = None) -> List[Dict[str, Any]]:
+    """Calls and token sums per (local date, model) since local midnight ``days - 1`` days ago, date then key order.
+
+    A call is a step with any of the three token columns. ``by="session"`` keys
+    the rows by session_id instead of model. CHECKPOINT rows (model NULL) are
+    keyed ``(compaction)``; other token rows without a model ``(none)``.
+    ``output_tokens`` is answer + thinking (the transcript does not split them).
+    """
+    if by not in ("model", "session"):
+        raise ValueError("by must be 'model' or 'session'")
+    _require_transcripts(conn)
+    since = _day_start(time.time() if now is None else now, days)
+    rows = conn.execute(
+        "SELECT ts, session_id, step_type, model, input_tokens, cache_read, output_tokens"
+        " FROM provider_transcript_steps WHERE provider = ? AND ts >= ?"
+        " AND (input_tokens IS NOT NULL OR cache_read IS NOT NULL OR output_tokens IS NOT NULL)",
+        (PROVIDER, store.ts_value(conn, since)),
+    ).fetchall()
+    groups: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for raw in rows:
+        row = dict(raw)
+        epoch = store.ts_epoch(row["ts"])
+        date = datetime.fromtimestamp(epoch).strftime("%Y-%m-%d") if epoch is not None else "?"
+        if by == "session":
+            key = row["session_id"]
+        else:
+            key = row["model"] or (COMPACTION if row["step_type"] == "CHECKPOINT" else NO_MODEL)
+        entry = groups.setdefault((date, key), {"date": date, "key": key, "calls": 0, "input_tokens": 0,
+                                                "cache_read": 0, "output_tokens": 0})
+        entry["calls"] += 1
+        for column in ("input_tokens", "cache_read", "output_tokens"):
+            entry[column] += int(row[column] or 0)
+    return [groups[key] for key in sorted(groups)]
+
+
+def usage_total(rows: Iterable[Dict[str, Any]]) -> Dict[str, int]:
+    total = {"calls": 0, "input_tokens": 0, "cache_read": 0, "output_tokens": 0}
+    for row in rows:
+        for column in total:
+            total[column] += row[column]
+    return total
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m llm_relay.antigravity.report",
                                      description="Read-only reports on recorded Antigravity traffic.")
@@ -276,6 +506,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_blobs.add_argument("--kind", help="only this kind (e.g. system_instruction)")
     p_blob = sub.add_parser("blob", help="the body of one stored blob")
     p_blob.add_argument("sha_prefix")
+    p_transcripts = sub.add_parser("transcripts", help="last conversations collected from agy's transcript files")
+    p_transcripts.add_argument("-n", type=int, default=10)
+    p_transcript = sub.add_parser("transcript", help="collected steps of one conversation")
+    p_transcript.add_argument("session", help="session id, or a prefix of {}+ characters".format(SESSION_PREFIX_MIN))
+    p_transcript.add_argument("--width", type=int, default=600, help="characters kept per body (0 = all)")
+    p_transcript.add_argument("--thinking", action="store_true", help="also print each step's thinking")
+    p_usage = sub.add_parser("usage", help="model calls and tokens per local day from the collected transcripts")
+    p_usage.add_argument("--days", type=int, default=7, help="today and the N-1 days before it")
+    p_usage.add_argument("--by", choices=("model", "session"), default="model", help="second grouping key")
     args = parser.parse_args(argv)
     if not args.command:
         parser.print_help(sys.stderr)
@@ -321,12 +560,53 @@ def _run(conn: Any, args: argparse.Namespace) -> int:
                     print("  {}  {}".format(row["kind"], row["sha256"]), file=sys.stderr)
             return 1
         print(json.dumps(found[0]["body"], ensure_ascii=False, indent=2))
+    elif args.command in ("transcripts", "transcript", "usage"):
+        return _run_transcript_command(conn, args)
     else:
         lines = show(conn, args.session_id, args.width, thinking=args.thinking)
         if not lines:
             print("no stored turns for session {}".format(args.session_id), file=sys.stderr)
             return 1
         print("\n".join(lines))
+    return 0
+
+
+def _print_usage_row(label: str, key: str, row: Dict[str, Any]) -> None:
+    print("{:<10}  {:<36} calls={:<5} in={:<11} cache={:<11} out={}".format(
+        label, key, row["calls"], row["input_tokens"], row["cache_read"], row["output_tokens"]))
+
+
+def _run_transcript_command(conn: Any, args: argparse.Namespace) -> int:
+    if args.command == "transcripts":
+        for row in transcripts(conn, args.n):
+            sub = "sub of {}  ".format(row["parent_session_id"][:8]) if row["parent_session_id"] else ""
+            print("{:<14}  {}  {:<22} steps={:<4} calls={:<3} peak_ctx={:<7} out={:<6} {}{}".format(
+                row["last"] or "-", row["session_id"], row["model"] or "", row["steps"], row["calls"],
+                row["peak_context"], row["output_tokens"], sub, row["title"]))
+    elif args.command == "transcript":
+        found = match_sessions(conn, args.session)
+        if len(found) != 1:
+            if found:
+                print("session prefix {!r} matches more than one conversation; give more characters:".format(
+                    args.session), file=sys.stderr)
+                for sid in found:
+                    print("  {}".format(sid), file=sys.stderr)
+            elif len(args.session.strip()) < SESSION_PREFIX_MIN:
+                print("no collected conversation {!r}; a prefix needs at least {} characters".format(
+                    args.session, SESSION_PREFIX_MIN), file=sys.stderr)
+            else:
+                print("no collected conversation matches {!r}".format(args.session), file=sys.stderr)
+            return 1
+        lines = transcript(conn, found[0], args.width, thinking=args.thinking)
+        if not lines:
+            print("no collected steps for session {}".format(found[0]), file=sys.stderr)
+            return 1
+        print("\n".join(lines))
+    else:
+        rows = usage(conn, args.days, by=args.by)
+        for row in rows:
+            _print_usage_row(row["date"], row["key"], row)
+        _print_usage_row("total", "", usage_total(rows))
     return 0
 
 
