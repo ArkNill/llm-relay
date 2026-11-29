@@ -28,6 +28,10 @@ All notable changes to llm-relay are documented here.
   either table is missing: SQLite stores get them automatically, PostgreSQL needs
   `docs/migrate-provider-tables.py --pg ... --apply`. The relay does not use the new tables.
   `store.log_quota` takes an optional `ts` (epoch seconds); existing callers are unchanged.
+  Provider report: the new `transcripts`, `transcript SESSION` (an id or a prefix of 8+
+  characters, `--width`, `--thinking`) and `usage [--days N] [--by model|session]` commands read
+  the collector tables; on a store without them they print one line pointing at
+  `docs/migrate-provider-tables.py` and exit 1.
 - **Antigravity relay records more of each call** (2026-11-27): `provider_requests` gains 15
   nullable columns. Values the relay already parsed: `finish_reason`, `trace_id`, `response_id`,
   `trajectory_id`, `system_chars`, `tools_count`. Timing from receipt of the request:
