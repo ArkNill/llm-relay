@@ -33,6 +33,14 @@ def _sqlite_only():
     assert not db._USE_PG
 
 
+@pytest.fixture(autouse=True)
+def _fresh_warning_memory():
+    # The once-an-hour WARNING memory lives for the process; each test starts without it.
+    ingest._last_warned.clear()
+    yield
+    ingest._last_warned.clear()
+
+
 @pytest.fixture
 def conn(tmp_path):
     connection = get_conn(tmp_path / "ingest.db")
@@ -154,7 +162,9 @@ SID_B = "0000000b-0000-4000-8000-00000000000b"
 SID_SUB = "0000000c-0000-4000-8000-00000000000c"
 T0 = "2026-11-29T05:54:09Z"
 T0_EPOCH = datetime(2026, 11, 29, 5, 54, 9, tzinfo=timezone.utc).timestamp()
-_MTIME = [1795900000 * 10 ** 9]
+# Fresh mtimes (now and later): a file the tests write is one agy is still writing, so an unfinished
+# last line waits (TAIL_GRACE_SECONDS); the tests that need a settled file move its mtime back.
+_MTIME = [time.time_ns()]
 
 
 def _line(**obj):
@@ -445,7 +455,10 @@ def test_a_failing_row_keeps_the_cursor_and_does_not_stop_other_files(conn, home
         counters = _pass(conn, home)
     assert (counters["errors"], counters["steps_inserted"]) == (1, 7)
     sessions = {r["session_id"]: r for r in _rows(conn, "provider_transcript_sessions")}
-    assert list(sessions) == [SID_B]  # no cursor for the failed file
+    # The failed file has no cursor, but its row counts the five steps that did go in.
+    assert (sessions[SID_A]["steps"], sessions[SID_A]["file_size"], sessions[SID_A]["file_mtime_ns"]) == (
+        5, None, None)
+    assert sessions[SID_B]["file_size"] == _transcript_path(home, SID_B).stat().st_size
     assert "first: step 5, DataError" in caplog.records[0].getMessage()
     assert "합성" not in caplog.text  # never a body in the log
 
@@ -453,6 +466,107 @@ def test_a_failing_row_keeps_the_cursor_and_does_not_stop_other_files(conn, home
     retry = _pass(conn, home)
     assert (retry["files_read"], retry["steps_inserted"], retry["errors"]) == (1, 1, 0)
     assert len(_steps(conn)) == 6
+
+
+def test_values_postgres_would_refuse_are_filtered_while_parsing(conn, home):
+    _write_transcript(home, SID_A, [
+        _line(**_base(-1, "GENERIC")), _line(**_base(2 ** 31, "GENERIC")),  # bad lines: no row could take them
+        _line(**_base(0, "GENERIC")), _line(**_base(ingest.INT32_MAX, "GENERIC")),
+        _line(**_base(1, "PLANNER_RESPONSE", input_tokens=2 ** 31, cache_read_tokens=-5,
+                      output_tokens=ingest.INT32_MAX)),
+        _line(**_base(2, "GENERIC", created_at="1969-12-31T23:59:59Z")),
+        _line(**_base(3, "GENERIC", created_at="9999-12-31T23:00:00-05:00")),  # year 10000 in UTC
+    ])
+    counters = _pass(conn, home)
+    assert (counters["bad_lines"], counters["steps_inserted"], counters["unknown_keys"], counters["errors"]) == (
+        2, 5, 2, 0)
+    rows = _steps(conn)
+    assert sorted(rows) == [0, 1, 2, 3, ingest.INT32_MAX]
+    assert (rows[1]["input_tokens"], rows[1]["cache_read"], rows[1]["output_tokens"]) == (None, None, ingest.INT32_MAX)
+    assert json.loads(rows[1]["extra"]) == {"input_tokens": 2 ** 31, "cache_read_tokens": -5}
+    for index, raw in ((2, "1969-12-31T23:59:59Z"), (3, "9999-12-31T23:00:00-05:00")):
+        assert json.loads(rows[index]["extra"]) == {"created_at_raw": raw}
+        assert abs(rows[index]["ts"] - time.time()) < 60  # collection time
+
+
+def test_parse_created_at_keeps_to_1970_through_9999():
+    assert ingest.parse_created_at("1970-01-01T00:00:00Z") == 0.0
+    assert ingest.parse_created_at("1970-01-01T08:59:59+09:00") is None  # 1969 in UTC
+    assert ingest.parse_created_at("9999-12-31T23:59:59Z") == datetime(
+        9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc).timestamp()
+    assert ingest.parse_created_at("9999-12-31T23:59:59.5Z") is None
+    assert ingest.parse_created_at("0001-01-01T00:00:00Z") is None
+
+
+def test_a_failed_update_keeps_the_stored_ts_in_the_conversation_row(conn, home, monkeypatch):
+    _write_transcript(home, SID_A, [_line(**_base(0, "GENERIC", created_at="2026-11-29T01:00:00Z")),
+                                    _line(**_base(1, "GENERIC", created_at="2026-11-29T02:00:00Z"))])
+    _pass(conn, home)
+    _write_transcript(home, SID_A, [_line(**_base(0, "GENERIC", created_at="2026-11-29T01:00:00Z")),
+                                    _line(**_base(1, "GENERIC", created_at="2026-11-29T05:00:00Z")),
+                                    _line(**_base(2, "GENERIC", created_at="2026-11-29T03:00:00Z"))])
+    original = store.write_transcript_steps
+
+    def update_fails(connection, **kwargs):
+        inserted, _, _ = original(connection, **dict(kwargs, updates=[]))
+        return inserted, 0, [(step["step_index"], "DataError") for step in kwargs["updates"]]
+
+    monkeypatch.setattr(store, "write_transcript_steps", update_fails)
+    counters = _pass(conn, home)
+    assert (counters["errors"], counters["steps_inserted"], counters["steps_updated"]) == (1, 1, 0)
+    session = _rows(conn, "provider_transcript_sessions")[0]
+    hour = 3600.0
+    assert session["steps"] == 3 and session["last_step_ts"] - session["first_step_ts"] == 2 * hour  # not 4 h
+    assert session["file_size"] != _transcript_path(home, SID_A).stat().st_size  # the old cursor stays
+
+
+def test_the_same_write_failure_is_logged_once_then_hourly(conn, home, monkeypatch, caplog):
+    _write_transcript(home, SID_A, SIX_TYPES)
+    monkeypatch.setattr(store, "write_transcript_steps",
+                        lambda connection, **kwargs: (0, 0, [(0, "DataError")]))
+    clock = iter([100.0, 130.0, 100.0 + 3599, 100.0 + 3600, 100.0 + 3630])
+    monkeypatch.setattr(ingest, "_monotonic", lambda: next(clock))
+    with caplog.at_level("WARNING", logger="llm-relay.agy-ingest"):
+        for _ in range(5):
+            assert _pass(conn, home)["errors"] == 1  # every pass retries and counts
+    assert [r.getMessage() for r in caplog.records] == [
+        "session {}: 1 of 6 step writes failed (first: step 0, DataError)".format(SID_A)] * 2
+
+
+def _settle(path, seconds):
+    """Make the file look untouched for ``seconds``."""
+    mtime = time.time_ns() - int(seconds * 10 ** 9)
+    os.utime(path, ns=(mtime, mtime))
+
+
+def test_a_settled_unfinished_last_line_that_is_whole_json_is_loaded(conn, home):
+    path = _write_transcript(home, SID_A, SIX_TYPES[:3], tail=b"")  # the last line lacks only its newline
+    fresh = _pass(conn, home)
+    assert (fresh["steps_inserted"], fresh["partial_tail"]) == (2, 1)  # still being written: waits
+    _settle(path, ingest.TAIL_GRACE_SECONDS - 20)
+    assert _pass(conn, home)["partial_tail"] == 1  # 100 s: still waits
+    _settle(path, ingest.TAIL_GRACE_SECONDS + 1)
+    settled = _pass(conn, home)
+    assert (settled["steps_inserted"], settled["partial_tail"], settled["bad_lines"]) == (1, 0, 0)
+    session = _rows(conn, "provider_transcript_sessions")[0]
+    assert (session["steps"], session["file_size"]) == (3, path.stat().st_size)  # the cursor moved
+    assert _steps(conn)[2]["line_sha256"] == hashlib.sha256(SIX_TYPES[2]).hexdigest()
+    assert _write_count(_pass(conn, home)) == 0
+    # agy adds the newline after all: the same line, nothing to write.
+    path.write_bytes(path.read_bytes() + b"\n")
+    again = _pass(conn, home)
+    assert (again["files_read"], again["steps_inserted"], again["steps_updated"]) == (1, 0, 0)
+
+
+def test_a_settled_unfinished_last_line_that_is_not_json_is_a_bad_line(conn, home):
+    path = _write_transcript(home, SID_A, SIX_TYPES[:2] + [SIX_TYPES[2][:20]], tail=b"")
+    _settle(path, ingest.TAIL_GRACE_SECONDS + 60)
+    counters = _pass(conn, home)
+    assert (counters["steps_inserted"], counters["bad_lines"], counters["partial_tail"]) == (2, 1, 0)
+    assert _rows(conn, "provider_transcript_sessions")[0]["file_size"] == path.stat().st_size
+    assert _pass(conn, home)["files_read"] == 0  # the cursor moved on
+    _write_transcript(home, SID_A, SIX_TYPES[:3])  # the file changes later: read again
+    assert _pass(conn, home)["steps_inserted"] == 1
 
 
 # ── conversation_summaries.db ──

@@ -102,6 +102,15 @@ _INT_KEYS = {"input_tokens": "input_tokens", "cache_read_tokens": "cache_read", 
 _JSON_KEYS = {"tool_calls": "tool_calls", "media": "media"}
 KNOWN_KEYS = frozenset({"step_index", "created_at"} | set(_TEXT_KEYS) | set(_INT_KEYS) | set(_JSON_KEYS))
 
+# Values PostgreSQL would refuse never reach an INSERT: one row that always fails would keep its file
+# from ever being finished. INTEGER is 32 bits; Python's datetime (TIMESTAMPTZ on the way in) ends in 9999.
+INT32_MAX = 2 ** 31 - 1
+_TS_MAX = datetime(9999, 12, 31, 23, 59, 59, tzinfo=timezone.utc).timestamp()
+# A last line without a newline in a file left alone this long is not being written any more.
+TAIL_GRACE_SECONDS = 120.0
+# The same failure of the same conversation is logged once, then at most once per this many seconds.
+WARNING_REPEAT_SECONDS = 3600.0
+
 # Quota thinning: a change smaller than this is only recorded once the newest row is this old.
 QUOTA_MIN_CHANGE = 0.01
 QUOTA_REFRESH_SECONDS = 300.0
@@ -135,8 +144,16 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _is_int32(value: Any) -> bool:
+    """A non-negative int a PostgreSQL INTEGER column takes."""
+    return _is_int(value) and 0 <= value <= INT32_MAX
+
+
 def parse_created_at(value: Any) -> Optional[float]:
-    """Epoch seconds of an RFC 3339 time such as ``2026-11-29T05:54:09Z`` (no offset = UTC); None if unreadable."""
+    """Epoch seconds of an RFC 3339 time such as ``2026-11-29T05:54:09Z`` (no offset = UTC); None if unreadable.
+
+    A time before 1970-01-01 or after 9999-12-31 (in UTC) counts as unreadable.
+    """
     if not isinstance(value, str):
         return None
     match = _CREATED_AT.fullmatch(value.strip())
@@ -154,6 +171,8 @@ def parse_created_at(value: Any) -> Optional[float]:
         digits = offset[1:].replace(":", "")
         delta = timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
         epoch -= delta.total_seconds() if offset[0] == "+" else -delta.total_seconds()
+    if not 0.0 <= epoch <= _TS_MAX:
+        return None
     return epoch
 
 
@@ -163,7 +182,7 @@ def _parse_line(raw: bytes, now: float, counts: Dict[str, int]) -> Optional[Dict
         obj = json.loads(raw.decode("utf-8", errors="replace"))
     except Exception:  # ValueError, or RecursionError for absurd nesting
         return None
-    if not isinstance(obj, dict) or not _is_int(obj.get("step_index")):
+    if not isinstance(obj, dict) or not _is_int32(obj.get("step_index")):
         return None
     extra: Dict[str, Any] = {}
     step: Dict[str, Any] = {"step_index": obj["step_index"], "line_sha256": hashlib.sha256(raw).hexdigest()}
@@ -177,7 +196,7 @@ def _parse_line(raw: bytes, now: float, counts: Dict[str, int]) -> Optional[Dict
             counts["unknown_keys"] += 1
     for key, column in _INT_KEYS.items():
         value = obj.get(key)
-        if value is None or _is_int(value):
+        if value is None or _is_int32(value):
             step[column] = value  # a missing key stays NULL, not 0
         else:
             step[column] = None
@@ -201,14 +220,16 @@ def _parse_line(raw: bytes, now: float, counts: Dict[str, int]) -> Optional[Dict
     return step
 
 
-def parse_transcript(data: bytes, now: Optional[float] = None) -> Dict[str, Any]:
+def parse_transcript(data: bytes, now: Optional[float] = None, accept_tail: bool = False) -> Dict[str, Any]:
     """Parse the bytes of one transcript_full.jsonl. Never raises.
 
     Returns ``{"steps": {step_index: step}, "bad_lines", "dup_steps",
     "unknown_types", "unknown_keys": int, "partial_tail": bool}``. Blank lines
     are ignored; bytes after the last newline are a line still being written
-    (``partial_tail``) and are not parsed; a complete line that is not a JSON
-    object with an integer ``step_index`` is a bad line. When a step number
+    (``partial_tail``) and are not parsed -- unless ``accept_tail``, for a file
+    nobody writes any more: then they are parsed like any other line. A line
+    that is not a JSON object with a ``step_index`` from 0 to ``INT32_MAX`` is a
+    bad line. When a step number
     repeats, the later line wins. ``now`` (default: the current time) is the ts
     of a step whose ``created_at`` cannot be read; the original value is kept in
     ``extra["created_at_raw"]``.
@@ -219,7 +240,10 @@ def parse_transcript(data: bytes, now: Optional[float] = None) -> Dict[str, Any]
     lines = data.split(b"\n")
     tail = lines.pop()  # empty when the file ends with a newline
     if tail.strip():
-        result["partial_tail"] = True
+        if accept_tail:
+            lines.append(tail)
+        else:
+            result["partial_tail"] = True
     for raw in lines:
         if not raw.strip():
             continue
@@ -459,6 +483,25 @@ def transcript_files(root: Path, sessions: Optional[Set[str]] = None) -> List[Tu
     return found
 
 
+# (kind, session id, exception type) -> monotonic time of the last WARNING; one process, all passes.
+_last_warned: Dict[Tuple[str, str, str], float] = {}
+_monotonic = time.monotonic
+
+
+def _warn_limited(key: Tuple[str, str, str], message: str, *args: Any) -> None:
+    """WARNING the first time, then at most once per ``WARNING_REPEAT_SECONDS`` for the same key.
+
+    A row the database keeps refusing is retried every pass; without this a
+    resident collector would log the same line every 30 s.
+    """
+    now = _monotonic()
+    last = _last_warned.get(key)
+    if last is not None and now - last < WARNING_REPEAT_SECONDS:
+        return
+    _last_warned[key] = now
+    logger.warning(message, *args)
+
+
 def _same(stored: Any, new: Any, is_ts: bool) -> bool:
     if is_ts:
         stored = store.ts_epoch(stored)
@@ -495,7 +538,10 @@ def _ingest_file(conn: Any, session_id: str, path: str, known: Dict[str, Dict[st
         logger.warning("session %s: cannot read the transcript (%s)", session_id, type(exc).__name__)
         return
     counters["files_read"] += 1
-    parsed = parse_transcript(data)
+    # A last line without a newline in a file that has not changed for TAIL_GRACE_SECONDS (and did not
+    # change while it was read) will not be finished: parse it, and let the cursor move on.
+    settled = len(data) == stat.st_size and time.time() - stat.st_mtime_ns / 1e9 > TAIL_GRACE_SECONDS
+    parsed = parse_transcript(data, accept_tail=settled)
     del data
     for name in ("bad_lines", "dup_steps", "unknown_types", "unknown_keys"):
         counters[name] += parsed[name]
@@ -519,6 +565,7 @@ def _ingest_file(conn: Any, session_id: str, path: str, known: Dict[str, Dict[st
         counters["missing_in_file"] += missing
         logger.warning("session %s: %d stored steps are not in the transcript (kept)", session_id, missing)
 
+    failed: Set[int] = set()
     if dry_run:
         counters["steps_inserted"] += len(inserts)
         counters["steps_updated"] += len(updates)
@@ -530,28 +577,33 @@ def _ingest_file(conn: Any, session_id: str, path: str, known: Dict[str, Dict[st
         except Exception as exc:  # the commit itself
             _rollback(conn)
             counters["errors"] += 1
-            logger.warning("session %s: writing the steps failed (%s)", session_id, type(exc).__name__)
+            _warn_limited(("commit", session_id, type(exc).__name__), "session %s: writing the steps failed (%s)",
+                          session_id, type(exc).__name__)
             return
         counters["steps_inserted"] += inserted
         counters["steps_updated"] += updated
         if failures:
-            # The cursor stays: the next pass reads the file again and retries what is still missing or different.
+            # The cursor stays (below): the next pass reads the file again and retries what is still missing or
+            # different. The conversation row still gets the statistics of the rows that did go in.
             counters["errors"] += 1
-            logger.warning("session %s: %d of %d step writes failed (first: step %s, %s)", session_id,
-                           len(failures), len(inserts) + len(updates), failures[0][0], failures[0][1])
-            return
+            failed = {index for index, _ in failures}
+            _warn_limited(("steps", session_id, failures[0][1]),
+                          "session %s: %d of %d step writes failed (first: step %s, %s)", session_id,
+                          len(failures), len(inserts) + len(updates), failures[0][0], failures[0][1])
 
-    # Step statistics over every stored row of the conversation: unchanged rows keep their stored ts.
+    # Step statistics over every stored row of the conversation: unchanged rows keep their stored ts, and so
+    # does a row whose UPDATE failed; an INSERT that failed is not counted.
     step_ts = {index: store.ts_epoch(entry[1]) for index, entry in existing.items()}
     for step in inserts + updates:
-        step_ts[step["step_index"]] = step["ts"]
+        if step["step_index"] not in failed:
+            step_ts[step["step_index"]] = step["ts"]
     known_ts = [value for value in step_ts.values() if value is not None]
     values: Dict[str, Any] = {
         "steps": len(step_ts),
         "first_step_ts": min(known_ts) if known_ts else None,
         "last_step_ts": max(known_ts) if known_ts else None,
     }
-    if not parsed["partial_tail"]:
+    if not parsed["partial_tail"] and not failed:
         values["file_size"], values["file_mtime_ns"] = file_key
     if not _session_changed(stored, values):
         return
@@ -562,7 +614,8 @@ def _ingest_file(conn: Any, session_id: str, path: str, known: Dict[str, Dict[st
         except Exception as exc:
             _rollback(conn)
             counters["errors"] += 1
-            logger.warning("session %s: writing the conversation row failed (%s)", session_id, type(exc).__name__)
+            _warn_limited(("session", session_id, type(exc).__name__),
+                          "session %s: writing the conversation row failed (%s)", session_id, type(exc).__name__)
             return
     written.add(session_id)
     known[session_id] = dict(stored or {}, **values)

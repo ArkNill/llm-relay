@@ -22,7 +22,8 @@ All notable changes to llm-relay are documented here.
   `display_name` NULL; a bucket is written when it changed by at least 0.01, or changed at all and
   the newest row is 5 minutes old. A pass skips transcripts whose size and mtime match the cursor,
   inserts new steps, updates a step whose line changed (sha256 of the raw line) and never deletes;
-  a last line without a newline waits for the next pass. `--watch SECONDS` (at least 5) repeats,
+  a last line without a newline waits for a later pass while the file changed in the last
+  2 minutes, after that it is read like any other line. `--watch SECONDS` (at least 5) repeats,
   `-q` stays silent on idle passes, `--json` prints the counters, `--full`, `--dry-run`,
   `--session ID`, `--no-quota` and `--no-summaries` narrow a pass. Exit 3 (nothing written) while
   either table is missing: SQLite stores get them automatically, PostgreSQL needs
