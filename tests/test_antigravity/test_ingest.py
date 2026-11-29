@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import tempfile
 import time
 from datetime import datetime, timezone
 
@@ -538,19 +539,138 @@ def test_summaries_without_the_expected_columns(conn, home):
     assert all(row[f] is None for f in store.TRANSCRIPT_SESSION_META_FIELDS)
 
 
-def test_summaries_db_is_opened_read_only(home, monkeypatch):
-    path = _make_summaries(home, [_summary_row(SID_A)])
-    calls = []
+def _names(directory):
+    return sorted(os.listdir(str(directory)))
+
+
+def _digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else None
+
+
+@pytest.fixture
+def private_tmp(tmp_path, monkeypatch):
+    """Where tempfile.mkdtemp puts the collector's copy, so a test can see that nothing is left there."""
+    base = tmp_path / "private-tmp"
+    base.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(base))
+    return base
+
+
+@pytest.fixture
+def connect_spy(monkeypatch):
+    targets = []
     real_connect = sqlite3.connect
 
     def spy(target, *args, **kwargs):
-        calls.append((target, kwargs))
+        targets.append(str(target))
         return real_connect(target, *args, **kwargs)
 
     monkeypatch.setattr(ingest.sqlite3, "connect", spy)
+    return targets
+
+
+def _make_wal_summaries(root, session_ids):
+    """A WAL-mode conversation list closed cleanly: SQLite removes -wal and -shm on the last close."""
+    path = root / ingest.SUMMARIES_DB
+    connection = sqlite3.connect(str(path))
+    assert connection.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    connection.execute("CREATE TABLE conversation_summaries (conversation_id, title, parent_conversation_id)")
+    connection.executemany("INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                           [(sid, "합성", "") for sid in session_ids])
+    connection.commit()
+    connection.close()
+    return path
+
+
+def test_summaries_copy_leaves_no_wal_or_shm_in_the_agy_folder(home, private_tmp, connect_spy):
+    path = _make_wal_summaries(home, [SID_A])
+    before = _names(home)
+    assert before == ["brain", ingest.SUMMARIES_DB]  # clean close: no -wal / -shm
+    del connect_spy[:]  # sqlite3.connect is patched module-wide: drop the fixture's own calls
     rows, reason = ingest.read_summaries(path)
     assert reason is None and [r["conversation_id"] for r in rows] == [SID_A]
-    assert calls == [(path.resolve().as_uri() + "?mode=ro", {"uri": True, "timeout": 1.0})]
+    assert _names(home) == before
+    assert connect_spy and not [t for t in connect_spy if t.startswith(str(home))]  # only the copy is opened
+    assert _names(private_tmp) == []  # the temporary directory is gone
+
+
+def test_summaries_rows_only_in_the_wal_of_an_open_writer_are_read(home, private_tmp, connect_spy):
+    path = _make_wal_summaries(home, [SID_A])
+    writer = sqlite3.connect(str(path))  # agy, running: its last commit is still in the -wal
+    try:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)", (SID_SUB, "하위", SID_A))
+        writer.commit()
+        before = _names(home)
+        assert before == ["brain", ingest.SUMMARIES_DB, ingest.SUMMARIES_DB + "-shm", ingest.SUMMARIES_DB + "-wal"]
+        wal = home / (ingest.SUMMARIES_DB + "-wal")
+        digests = (_digest(path), _digest(wal))
+        assert wal.stat().st_size > 0
+        del connect_spy[:]
+        rows, reason = ingest.read_summaries(path)
+        assert reason is None
+        assert {r["conversation_id"]: r["parent_conversation_id"] for r in rows} == {SID_A: "", SID_SUB: SID_A}
+        assert _names(home) == before and (_digest(path), _digest(wal)) == digests
+        assert not [t for t in connect_spy if t.startswith(str(home))]
+        # The writer is not blocked by the reader: it can still commit and checkpoint.
+        writer.execute("INSERT INTO conversation_summaries VALUES (?, ?, ?)", (SID_B, "b", ""))
+        writer.commit()
+        assert writer.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0] == 0
+    finally:
+        writer.close()
+    assert _names(private_tmp) == []
+
+
+def test_summaries_temporary_directory_is_removed_after_a_failure_too(home, private_tmp):
+    (home / ingest.SUMMARIES_DB).write_bytes(b"torn copy, not a database" * 200)
+    rows, reason = ingest.read_summaries(home / ingest.SUMMARIES_DB)
+    assert rows is None and reason == "DatabaseError"
+    assert _names(private_tmp) == []
+    assert ingest.read_summaries(home / "nowhere.db") == (None, "missing")
+
+
+def test_summaries_over_the_size_limit_are_not_copied(home, private_tmp, monkeypatch):
+    path = _make_summaries(home, [_summary_row(SID_A)])
+    monkeypatch.setattr(ingest, "SUMMARIES_MAX_BYTES", path.stat().st_size - 1)
+    copies = []
+    monkeypatch.setattr(ingest, "_copy_file", lambda *a: copies.append(a))
+    assert ingest.read_summaries(path) == (None, "too large")
+    assert copies == [] and _names(private_tmp) == []
+    assert ingest.SUMMARIES_MAX_BYTES < 256 * 1024 * 1024
+    monkeypatch.undo()
+    assert ingest.SUMMARIES_MAX_BYTES == 256 * 1024 * 1024
+
+
+def test_summaries_state_skips_an_unchanged_list_between_watch_passes(conn, home, monkeypatch):
+    path = _make_summaries(home, [_summary_row(SID_A)])
+    copies = []
+    real_copy = ingest._copy_file
+    monkeypatch.setattr(ingest, "_copy_file", lambda src, dst: copies.append(src) or real_copy(src, dst))
+    state = {}
+    first = _pass(conn, home, summaries=True, state=state)
+    assert (first["sessions_written"], first["summaries_skipped"], len(copies)) == (1, 0, 1)
+    second = _pass(conn, home, summaries=True, state=state)
+    assert (second["summaries_skipped"], _write_count(second), len(copies)) == (1, 0, 1)  # not copied again
+    assert _pass(conn, home, summaries=True, state=state, full=True)["summaries_skipped"] == 0  # --full reads
+    assert _pass(conn, home, summaries=True)["summaries_skipped"] == 0  # no state: every pass reads
+    copied = len(copies)
+
+    connection = sqlite3.connect(str(path))
+    connection.execute("UPDATE conversation_summaries SET title = ?", ("바뀐 제목",))
+    connection.commit()
+    connection.close()
+    os.utime(path, ns=(path.stat().st_mtime_ns + 10 ** 9,) * 2)
+    third = _pass(conn, home, summaries=True, state=state)
+    assert (third["summaries_skipped"], third["sessions_written"], len(copies)) == (0, 1, copied + 1)
+    assert _rows(conn, "provider_transcript_sessions")[0]["title"] == "바뀐 제목"
+
+
+def test_summaries_state_is_not_kept_after_a_failed_read(conn, home):
+    (home / ingest.SUMMARIES_DB).write_bytes(b"not a database" * 100)
+    state = {}
+    assert _pass(conn, home, summaries=True, state=state)["summaries_error"] == 1
+    again = _pass(conn, home, summaries=True, state=state)
+    assert (again["summaries_error"], again["summaries_skipped"]) == (1, 0)  # tried again, not skipped
 
 
 # ── Quota snapshot ──
@@ -753,7 +873,7 @@ def test_watch_keeps_going_after_a_failed_pass_and_stops_on_sigterm(monkeypatch,
     monkeypatch.setattr(ingest, "MIN_WATCH_SECONDS", 0.0)
     calls = []
 
-    def one_pass(args, should_stop=None):
+    def one_pass(args, should_stop=None, state=None):
         calls.append(should_stop())
         if len(calls) == 1:
             raise RuntimeError("synthetic failure with a body that must not be logged")
@@ -772,7 +892,7 @@ def test_watch_keeps_going_after_a_failed_pass_and_stops_on_sigterm(monkeypatch,
 
 def test_watch_exits_3_when_the_tables_are_missing(monkeypatch, capsys):
     monkeypatch.setattr(ingest, "MIN_WATCH_SECONDS", 0.0)
-    monkeypatch.setattr(ingest, "_one_pass", lambda args, should_stop=None: (["provider_transcript_steps"],
+    monkeypatch.setattr(ingest, "_one_pass", lambda args, should_stop=None, state=None: (["provider_transcript_steps"],
                                                                              ingest.new_counters()))
     assert ingest.main(["--watch", "0.01"]) == 3
     assert "missing table(s) provider_transcript_steps" in capsys.readouterr().err

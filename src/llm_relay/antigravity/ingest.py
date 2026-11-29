@@ -8,9 +8,9 @@ else ``~/.gemini/antigravity-cli``):
   next to it has the bodies cut short and ``chunks/`` holds byte pieces of the
   full file, so neither is read.
 - ``conversation_summaries.db`` -- agy's SQLite list of conversations (title,
-  parent conversation, ...), opened ``mode=ro`` for one SELECT and closed at once
-  so that agy's WAL checkpoints are not held up; one ``provider_transcript_sessions``
-  row per conversation.
+  parent conversation, ...), one ``provider_transcript_sessions`` row per
+  conversation. SQLite never opens agy's file: the database and its ``-wal`` are
+  copied into a temporary directory and the copy is read (``read_summaries``).
 - the quota snapshot agy's status line script writes (``LLM_RELAY_AGY_QUOTA_SNAPSHOT``,
   else ``~/.llm-relay/antigravity/quota-snapshot.json``) -- ``provider_quota`` rows
   with ``group_name`` and ``display_name`` NULL, which tells them apart from the
@@ -51,6 +51,7 @@ with ``--dry-run`` the write counters are what would have been written):
   ``unknown_keys`` keys outside ``KNOWN_KEYS`` or with a value of an unexpected
   type (both stored in the row, ``extra`` for the keys): a change of agy's format.
 - ``summaries_error`` conversation_summaries.db could not be read ·
+  ``summaries_skipped`` 1 when ``--watch`` found it unchanged and did not copy it ·
   ``quota_errors`` the quota snapshot was unusable · ``errors`` failed database
   work: a transcript whose rows did not all go in keeps its cursor and is
   retried, a failed metadata or quota write is retried next pass.
@@ -70,9 +71,11 @@ import logging
 import math
 import os
 import re
+import shutil
 import signal
 import sqlite3
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -87,6 +90,8 @@ DEFAULT_HOME = "~/.gemini/antigravity-cli"
 DEFAULT_QUOTA_SNAPSHOT = "~/.llm-relay/antigravity/quota-snapshot.json"
 TRANSCRIPT_PARTS = (".system_generated", "logs", "transcript_full.jsonl")
 SUMMARIES_DB = "conversation_summaries.db"
+# Larger than any plausible conversation list (2026-11: about 2 MB for 75 conversations): not copied.
+SUMMARIES_MAX_BYTES = 256 * 1024 * 1024
 
 # Step types seen in agy 1.5.17; anything else is stored but counted in unknown_types.
 KNOWN_TYPES = frozenset({"USER_INPUT", "PLANNER_RESPONSE", "GENERIC", "SYSTEM_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE"})
@@ -109,7 +114,7 @@ WARNING_COUNTERS = ("bad_lines", "dup_steps", "missing_in_file", "unknown_types"
                     "summaries_error", "quota_errors", "errors")
 COUNTERS = ("files", "files_read", "files_changed") + WRITE_COUNTERS + (
     "bad_lines", "dup_steps", "missing_in_file", "partial_tail", "unknown_types", "unknown_keys",
-    "summaries_error", "quota_errors", "errors")
+    "summaries_error", "summaries_skipped", "quota_errors", "errors")
 
 # "2026-11-29T05:54:09Z", with optional fraction (any number of digits) and numeric offset.
 _CREATED_AT = re.compile(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|z|[+-]\d{2}:?\d{2})?")
@@ -257,27 +262,75 @@ def meta_sha256(meta: Dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
 
 
-def read_summaries(path: Path) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
-    """``(rows, None)`` from agy's conversation_summaries table, or ``(None, reason)``. Read-only, never raises.
+def _file_key(path: str) -> Optional[Tuple[int, int]]:
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return None
+    return stat.st_size, stat.st_mtime_ns
 
-    One ``SELECT *`` on a ``mode=ro`` connection with a 1 s busy timeout, closed
-    right after: a long read transaction would stop agy from checkpointing its WAL.
+
+def summaries_signature(path: Path) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    """(size, mtime_ns) of conversation_summaries.db and of its ``-wal`` (None = no such file)."""
+    return _file_key(str(path)), _file_key(str(path) + "-wal")
+
+
+def _copy_file(source: str, target: str) -> None:
+    # A plain read: SQLite never opens agy's file, so it neither locks it nor creates -wal / -shm beside it.
+    with open(source, "rb") as reader, open(target, "wb") as writer:
+        shutil.copyfileobj(reader, writer, 1024 * 1024)
+
+
+def read_summaries(path: Path) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """``(rows, None)`` from agy's conversation_summaries table, or ``(None, reason)``. Never raises.
+
+    agy keeps the database in WAL mode and writes it while it runs. Opening it,
+    even ``mode=ro``, would take a shared lock on agy's file and, while agy is
+    not running, leave a fresh ``-wal`` / ``-shm`` in agy's folder. So the
+    database and its ``-wal`` (when there is one; ``-shm`` is only an index
+    SQLite rebuilds) are copied with plain reads into a private temporary
+    directory, the copy gets one ``SELECT *``, and the directory is removed. A
+    copy torn by a concurrent write fails to open or to read and gives
+    ``(None, reason)``: the next pass tries again. A file over
+    ``SUMMARIES_MAX_BYTES`` is not copied (``"too large"``).
     """
-    if not os.path.isfile(str(path)):
+    source = str(path)
+    if not os.path.isfile(source):
         return None, "missing"
+    wal = source + "-wal"
+    for name in (source, wal):
+        size = _file_key(name)
+        if size is not None and size[0] > SUMMARIES_MAX_BYTES:
+            return None, "too large"
+    workdir = tempfile.mkdtemp(prefix="llm-relay-agy-summaries-")
     try:
-        source = sqlite3.connect(Path(os.path.abspath(str(path))).as_uri() + "?mode=ro", uri=True, timeout=1.0)
-    except Exception as exc:
-        return None, type(exc).__name__
-    try:
-        source.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
-        cursor = source.execute("SELECT * FROM conversation_summaries")
-        names = [column[0] for column in cursor.description]
-        fetched = cursor.fetchall()
-    except Exception as exc:
-        return None, type(exc).__name__
+        copy = os.path.join(workdir, SUMMARIES_DB)
+        try:
+            _copy_file(source, copy)
+            if os.path.isfile(wal):
+                _copy_file(wal, copy + "-wal")
+        except FileNotFoundError:
+            if not os.path.isfile(copy):
+                return None, "missing"
+            # The -wal went away between the check and the copy: agy checkpointed it into the database.
+            return None, "changed while copied"
+        except Exception as exc:
+            return None, type(exc).__name__
+        try:
+            connection = sqlite3.connect(copy, timeout=1.0)
+        except Exception as exc:
+            return None, type(exc).__name__
+        try:
+            connection.text_factory = lambda raw: raw.decode("utf-8", errors="replace")
+            cursor = connection.execute("SELECT * FROM conversation_summaries")
+            names = [column[0] for column in cursor.description]
+            fetched = cursor.fetchall()
+        except Exception as exc:
+            return None, type(exc).__name__
+        finally:
+            connection.close()
     finally:
-        source.close()
+        shutil.rmtree(workdir, ignore_errors=True)
     if "conversation_id" not in names:
         return None, "no conversation_id column"
     return [dict(zip(names, row)) for row in fetched], None
@@ -511,12 +564,20 @@ def _ingest_file(conn: Any, session_id: str, path: str, known: Dict[str, Dict[st
 
 
 def _ingest_summaries(conn: Any, root: Path, sessions: Optional[Set[str]], known: Dict[str, Dict[str, Any]],
-                      counters: Dict[str, Any], written: Set[str], *, dry_run: bool) -> None:
-    rows, reason = read_summaries(root / SUMMARIES_DB)
+                      counters: Dict[str, Any], written: Set[str], *, dry_run: bool, full: bool,
+                      state: Optional[Dict[str, Any]]) -> None:
+    path = root / SUMMARIES_DB
+    signature = summaries_signature(path)  # before copying, like the transcript stat
+    if (state is not None and not full and signature[0] is not None
+            and state.get("summaries_signature") == signature):
+        counters["summaries_skipped"] = 1  # neither the database nor its -wal changed since the last pass
+        return
+    rows, reason = read_summaries(path)
     if rows is None:
         counters["summaries_error"] += 1
         logger.warning("%s not read (%s); steps are collected without it", SUMMARIES_DB, reason)
         return
+    failed = False
     for row in rows:
         session_id = row.get("conversation_id")
         if not isinstance(session_id, str) or not session_id:
@@ -535,11 +596,14 @@ def _ingest_summaries(conn: Any, root: Path, sessions: Optional[Set[str]], known
             except Exception as exc:
                 _rollback(conn)
                 counters["errors"] += 1
+                failed = True
                 logger.warning("session %s: writing the conversation metadata failed (%s)", session_id,
                                type(exc).__name__)
                 continue
         written.add(session_id)
         known[session_id] = dict(stored or {}, meta_sha256=digest)
+    if state is not None and not dry_run and not failed:
+        state["summaries_signature"] = signature
 
 
 def _ingest_quota(conn: Any, path: Path, counters: Dict[str, Any], *, dry_run: bool) -> None:
@@ -588,6 +652,7 @@ def run_pass(
     quota: bool = True,
     quota_path: Optional[Any] = None,
     should_stop: Optional[Callable[[], bool]] = None,
+    state: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """One collection pass over the agy home ``root``; returns the counters (``COUNTERS`` + ``elapsed_s``).
 
@@ -602,7 +667,10 @@ def run_pass(
     there (the file in progress is finished; metadata and quota are skipped).
     ``files_changed`` counts transcripts whose cursor did not match,
     ``files_read`` those read (with ``full``, also unchanged ones), ``sessions_written``
-    distinct conversation rows written.
+    distinct conversation rows written. ``state`` is a dict the caller keeps
+    between passes (``--watch``): with it, conversation_summaries.db is not
+    copied again while its and its ``-wal``'s (size, mtime_ns) stay the same
+    (``summaries_skipped`` = 1); without it, every pass reads it.
     """
     started = time.monotonic()
     counters = new_counters()
@@ -618,7 +686,8 @@ def run_pass(
         counters["files"] += 1
         _ingest_file(conn, session_id, path, known, counters, written, full=full, dry_run=dry_run)
     if not stopped and summaries:
-        _ingest_summaries(conn, root_path, wanted, known, counters, written, dry_run=dry_run)
+        _ingest_summaries(conn, root_path, wanted, known, counters, written, dry_run=dry_run, full=full,
+                          state=state)
     if not stopped and quota:
         _ingest_quota(conn, Path(quota_path).expanduser() if quota_path else default_quota_path(), counters,
                       dry_run=dry_run)
@@ -657,6 +726,7 @@ def format_summary(counters: Dict[str, Any], dry_run: bool = False) -> str:
         "steps +{steps_inserted} ~{steps_updated} sessions {sessions_written} quota +{quota_rows} "
         "bad={bad_lines} dup={dup_steps} missing={missing_in_file} partial={partial_tail} "
         "unknown_types={unknown_types} unknown_keys={unknown_keys} summaries_error={summaries_error} "
+        "summaries_skipped={summaries_skipped} "
         "quota_errors={quota_errors} errors={errors} {elapsed_s:.2f}s"
     ).format(dry=" (dry run)" if dry_run else "", **counters)
 
@@ -666,7 +736,8 @@ def is_quiet(counters: Dict[str, Any]) -> bool:
     return not any(counters[name] for name in WRITE_COUNTERS + WARNING_COUNTERS)
 
 
-def _one_pass(args: Any, should_stop: Optional[Callable[[], bool]] = None) -> Tuple[List[str], Dict[str, Any]]:
+def _one_pass(args: Any, should_stop: Optional[Callable[[], bool]] = None,
+              state: Optional[Dict[str, Any]] = None) -> Tuple[List[str], Dict[str, Any]]:
     """Open a connection, check the tables, run one pass, close. ``(missing tables, counters)``."""
     conn = _open_conn()
     try:
@@ -676,7 +747,8 @@ def _one_pass(args: Any, should_stop: Optional[Callable[[], bool]] = None) -> Tu
         # Resolved after the connection: importing llm_relay.proxy.db loads the repo env files first.
         root = Path(args.root).expanduser() if args.root else default_root()
         counters = run_pass(conn, root, full=args.full, sessions=args.sessions, dry_run=args.dry_run,
-                            summaries=not args.no_summaries, quota=not args.no_quota, should_stop=should_stop)
+                            summaries=not args.no_summaries, quota=not args.no_quota, should_stop=should_stop,
+                            state=state)
         return [], counters
     finally:
         conn.close()
@@ -698,6 +770,7 @@ def _report_missing(missing: List[str]) -> None:
 
 def _watch(args: Any) -> int:
     stop = threading.Event()
+    state: Dict[str, Any] = {}  # kept across passes: lets an unchanged conversation list be skipped
 
     def _request_stop(signum: int, frame: Any) -> None:
         stop.set()
@@ -711,7 +784,7 @@ def _watch(args: Any) -> int:
     try:
         while not stop.is_set():
             try:
-                missing, counters = _one_pass(args, should_stop=stop.is_set)
+                missing, counters = _one_pass(args, should_stop=stop.is_set, state=state)
             except Exception as exc:
                 logger.warning("pass failed (%s); next pass in %s s", type(exc).__name__, args.watch)
             else:

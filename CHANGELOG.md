@@ -12,9 +12,11 @@ All notable changes to llm-relay are documented here.
   the new `provider_transcript_steps` table: step type, source, status, model, body, thinking
   summary, error, tool calls, media and the token counts (`input_tokens`, `cache_read`,
   `output_tokens` = answer + thinking; NULL when the step has none); keys it does not know go to
-  `extra`. `conversation_summaries.db` (opened read-only for one SELECT) fills the new
-  `provider_transcript_sessions` table (title, parent conversation, nesting depth, agent, ...),
-  which also holds each transcript's read cursor. The quota snapshot written by agy's status line
+  `extra`. `conversation_summaries.db` fills the new `provider_transcript_sessions` table (title,
+  parent conversation, nesting depth, agent, ...), which also holds each transcript's read
+  cursor; SQLite never opens agy's file -- the database and its `-wal` are copied with plain
+  reads into a temporary directory that is removed afterwards (not over 256 MiB), and `--watch`
+  copies them again only when their size or mtime changed. The quota snapshot written by agy's status line
   script (`LLM_RELAY_AGY_QUOTA_SNAPSHOT`, default `~/.llm-relay/antigravity/quota-snapshot.json`)
   adds `provider_quota` rows stamped with the snapshot's own time and with `group_name` /
   `display_name` NULL; a bucket is written when it changed by at least 0.01, or changed at all and
