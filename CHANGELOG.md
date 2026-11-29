@@ -5,6 +5,27 @@ All notable changes to llm-relay are documented here.
 ## [Unreleased]
 
 ### Added
+- **Antigravity transcript collector** (2026-11-29): `python -m llm_relay.antigravity.ingest` reads
+  what agy itself writes to disk -- no network access, no agy process, nothing on the request
+  path. Each line of `brain/<conversation>/.system_generated/logs/transcript_full.jsonl` under the
+  agy home (`--root`, `LLM_RELAY_AGY_HOME`, default `~/.gemini/antigravity-cli`) becomes a row of
+  the new `provider_transcript_steps` table: step type, source, status, model, body, thinking
+  summary, error, tool calls, media and the token counts (`input_tokens`, `cache_read`,
+  `output_tokens` = answer + thinking; NULL when the step has none); keys it does not know go to
+  `extra`. `conversation_summaries.db` (opened read-only for one SELECT) fills the new
+  `provider_transcript_sessions` table (title, parent conversation, nesting depth, agent, ...),
+  which also holds each transcript's read cursor. The quota snapshot written by agy's status line
+  script (`LLM_RELAY_AGY_QUOTA_SNAPSHOT`, default `~/.llm-relay/antigravity/quota-snapshot.json`)
+  adds `provider_quota` rows stamped with the snapshot's own time and with `group_name` /
+  `display_name` NULL; a bucket is written when it changed by at least 0.01, or changed at all and
+  the newest row is 5 minutes old. A pass skips transcripts whose size and mtime match the cursor,
+  inserts new steps, updates a step whose line changed (sha256 of the raw line) and never deletes;
+  a last line without a newline waits for the next pass. `--watch SECONDS` (at least 5) repeats,
+  `-q` stays silent on idle passes, `--json` prints the counters, `--full`, `--dry-run`,
+  `--session ID`, `--no-quota` and `--no-summaries` narrow a pass. Exit 3 (nothing written) while
+  either table is missing: SQLite stores get them automatically, PostgreSQL needs
+  `docs/migrate-provider-tables.py --pg ... --apply`. The relay does not use the new tables.
+  `store.log_quota` takes an optional `ts` (epoch seconds); existing callers are unchanged.
 - **Antigravity relay records more of each call** (2026-11-27): `provider_requests` gains 15
   nullable columns. Values the relay already parsed: `finish_reason`, `trace_id`, `response_id`,
   `trajectory_id`, `system_chars`, `tools_count`. Timing from receipt of the request:
