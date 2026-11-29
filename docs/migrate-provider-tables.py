@@ -8,6 +8,11 @@ relay does not change the PostgreSQL schema itself: it checks for the three
 required tables and leaves capture off until they exist. SQLite stores get the
 same tables from the relay (``store.ensure_schema``).
 
+The transcript collector (``python -m llm_relay.antigravity.ingest``, 2026-11-29)
+writes provider_transcript_steps and provider_transcript_sessions (with two
+unique and two plain indexes); it exits 3 without writing while either table is
+missing. The relay does not use them, so creating them changes nothing for it.
+
 The report and the "complete" verdict cover every table and index of
 ``ALL_TABLES``. Columns added to a table after it was created are not this
 script's job: run ``docs/migrate-provider-columns.py`` for those.

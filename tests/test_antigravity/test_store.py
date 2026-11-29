@@ -55,6 +55,18 @@ EXPECTED_COLUMNS = {
         "display_name",
     ],
     "provider_blobs": ["id", "ts", "provider", "kind", "sha256", "size_bytes", "body"],
+    # Transcript collector (2026-11-29 spec section 2).
+    "provider_transcript_steps": [
+        "id", "ts", "provider", "session_id", "step_index", "source", "step_type", "status", "model",
+        "input_tokens", "cache_read", "output_tokens", "content", "thinking", "error", "tool_calls", "media",
+        "extra", "line_sha256", "ingested_at",
+    ],
+    "provider_transcript_sessions": [
+        "id", "ts", "provider", "session_id", "parent_session_id", "nesting_depth", "summary_step_count",
+        "agent_name", "title", "preview", "workspace_uris", "status", "conv_source", "last_modified_time",
+        "last_user_input_time", "meta_sha256", "steps", "first_step_ts", "last_step_ts", "file_size",
+        "file_mtime_ns", "updated_at",
+    ],
 }
 EXPECTED_INDEXES = {
     "idx_provider_requests_ts": ("provider_requests", ["ts"]),
@@ -63,8 +75,12 @@ EXPECTED_INDEXES = {
     "idx_provider_turns_ts": ("provider_turns", ["ts"]),
     "idx_provider_quota_bucket": ("provider_quota", ["provider", "bucket_id", "ts"]),
     "idx_provider_blobs_key": ("provider_blobs", ["provider", "kind", "sha256"]),
+    "idx_provider_tsteps_key": ("provider_transcript_steps", ["provider", "session_id", "step_index"]),
+    "idx_provider_tsteps_ts": ("provider_transcript_steps", ["ts"]),
+    "idx_provider_tsessions_key": ("provider_transcript_sessions", ["provider", "session_id"]),
+    "idx_provider_tsessions_last": ("provider_transcript_sessions", ["last_step_ts"]),
 }
-UNIQUE_INDEX_NAMES = {"idx_provider_blobs_key"}
+UNIQUE_INDEX_NAMES = {"idx_provider_blobs_key", "idx_provider_tsteps_key", "idx_provider_tsessions_key"}
 # "CREATE [UNIQUE] INDEX IF NOT EXISTS name ON table (columns)"
 INDEX_RE = re.compile(r"CREATE (UNIQUE )?INDEX IF NOT EXISTS (\w+) ON (\w+) \(([\w, ]+)\)")
 
@@ -152,6 +168,15 @@ def test_dialect_types_differ_only_where_specified():
         ("provider_turns", "response_message"): ("TEXT", "JSONB"),
         ("provider_turns", "thinking_blocks"): ("TEXT", "JSONB"),
         ("provider_blobs", "body"): ("TEXT", "JSONB"),
+        ("provider_transcript_steps", "tool_calls"): ("TEXT", "JSONB"),
+        ("provider_transcript_steps", "media"): ("TEXT", "JSONB"),
+        ("provider_transcript_steps", "extra"): ("TEXT", "JSONB"),
+        ("provider_transcript_steps", "ingested_at"): ts,
+        ("provider_transcript_sessions", "first_step_ts"): ("REAL", "TIMESTAMPTZ"),
+        ("provider_transcript_sessions", "last_step_ts"): ("REAL", "TIMESTAMPTZ"),
+        ("provider_transcript_sessions", "file_size"): ("INTEGER", "BIGINT"),
+        ("provider_transcript_sessions", "file_mtime_ns"): ("INTEGER", "BIGINT"),
+        ("provider_transcript_sessions", "updated_at"): ts,
     })
     assert differing == expected
     assert sqlite_types[("provider_turns", "storage_mode")] == "TEXT NOT NULL DEFAULT 'delta'"
@@ -682,7 +707,8 @@ BLOB_COLUMN_TYPES = [
     ("size_bytes", "INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"),
     ("body", "TEXT", "JSONB"),
 ]
-OLD_INDEXES = [name for name in EXPECTED_INDEXES if name != "idx_provider_blobs_key"]
+# The first release's indexes: those on the three required tables.
+OLD_INDEXES = [name for name, (table, _) in EXPECTED_INDEXES.items() if table in store.TABLES]
 SYSTEM_HASH, TOOLS_HASH, RESPONSE_HASH = "a" * 64, "b" * 64, "c" * 64
 
 RESPONSE_MESSAGE = [
@@ -721,7 +747,8 @@ def _schema_dump(connection):
 def test_new_constants_match_the_spec():
     assert store.NEW_REQUEST_COLUMNS == tuple(NEW_REQUEST_COLUMNS) == tuple(NEW_REQUEST_COLUMN_TYPES)
     assert store.OPTIONAL_TABLES == ("provider_blobs",)
-    assert store.ALL_TABLES == store.TABLES + store.OPTIONAL_TABLES
+    assert store.TRANSCRIPT_TABLES == ("provider_transcript_steps", "provider_transcript_sessions")
+    assert store.ALL_TABLES == store.TABLES + store.OPTIONAL_TABLES + store.TRANSCRIPT_TABLES
     assert store.UNIQUE_INDEXES == frozenset(UNIQUE_INDEX_NAMES)
     assert ("idx_provider_blobs_key", "provider_blobs", ("provider", "kind", "sha256")) in store.INDEXES
     assert all(len(index) == 3 and isinstance(index[2], tuple) for index in store.INDEXES)  # tuple format kept
@@ -763,15 +790,58 @@ def test_pg_ddl_snapshot_of_the_new_table_columns_and_unique_index():
         "    body JSONB\n"
         ")"
     )
-    assert store.PG_DDL[-1] == (
-        "CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_blobs_key ON provider_blobs (provider, kind, sha256)")
+    blob_key = "CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_blobs_key ON provider_blobs (provider, kind, sha256)"
+    assert blob_key in store.PG_DDL
     assert store.PG_DDL[0].endswith(
         "    error TEXT,\n    finish_reason TEXT,\n    trace_id TEXT,\n    response_id TEXT,\n"
         "    trajectory_id TEXT,\n    system_chars INTEGER,\n    tools_count INTEGER,\n    headers_ms REAL,\n"
         "    first_thought_ms REAL,\n    first_answer_ms REAL,\n    response_message JSONB,\n"
         "    thinking_blocks JSONB,\n    response_extra JSONB,\n    system_hash TEXT,\n    tools_hash TEXT,\n"
         "    response_hash TEXT\n)")
-    assert [s for s in store.PG_DDL if "UNIQUE" in s] == [store.PG_DDL[-1]]
+    assert [s for s in store.PG_DDL if "UNIQUE" in s] == [
+        blob_key,
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_tsteps_key"
+        " ON provider_transcript_steps (provider, session_id, step_index)",
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_provider_tsessions_key"
+        " ON provider_transcript_sessions (provider, session_id)",
+    ]
+
+
+def test_pg_ddl_snapshot_of_the_transcript_tables():
+    # Spec 2026-11-29 section 2: the tables come after provider_blobs, so PG_DDL[0..3] keep their place.
+    assert store.PG_DDL[4] == (
+        "CREATE TABLE IF NOT EXISTS provider_transcript_steps (\n"
+        "    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,\n"
+        "    ts TIMESTAMPTZ NOT NULL,\n"
+        "    provider TEXT NOT NULL,\n"
+        "    session_id TEXT NOT NULL,\n"
+        "    step_index INTEGER NOT NULL,\n"
+        "    source TEXT,\n    step_type TEXT,\n    status TEXT,\n    model TEXT,\n"
+        "    input_tokens INTEGER,\n    cache_read INTEGER,\n    output_tokens INTEGER,\n"
+        "    content TEXT,\n    thinking TEXT,\n    error TEXT,\n"
+        "    tool_calls JSONB,\n    media JSONB,\n    extra JSONB,\n"
+        "    line_sha256 TEXT NOT NULL,\n"
+        "    ingested_at TIMESTAMPTZ NOT NULL\n"
+        ")"
+    )
+    assert store.PG_DDL[5] == (
+        "CREATE TABLE IF NOT EXISTS provider_transcript_sessions (\n"
+        "    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,\n"
+        "    ts TIMESTAMPTZ NOT NULL,\n"
+        "    provider TEXT NOT NULL,\n"
+        "    session_id TEXT NOT NULL,\n"
+        "    parent_session_id TEXT,\n    nesting_depth INTEGER,\n    summary_step_count INTEGER,\n"
+        "    agent_name TEXT,\n    title TEXT,\n    preview TEXT,\n    workspace_uris TEXT,\n    status TEXT,\n"
+        "    conv_source TEXT,\n    last_modified_time TEXT,\n    last_user_input_time TEXT,\n"
+        "    meta_sha256 TEXT,\n    steps INTEGER,\n"
+        "    first_step_ts TIMESTAMPTZ,\n    last_step_ts TIMESTAMPTZ,\n"
+        "    file_size BIGINT,\n    file_mtime_ns BIGINT,\n"
+        "    updated_at TIMESTAMPTZ NOT NULL\n"
+        ")"
+    )
+    # The token columns are nullable without DEFAULT: a step without the key reads NULL, not 0.
+    for name in ("input_tokens", "cache_read", "output_tokens"):
+        assert dict(store.column_defs("provider_transcript_steps", "sqlite"))[name] == "INTEGER"
 
 
 def test_tables_present_default_names_only_the_required_tables(conn, tmp_path):
@@ -784,7 +854,8 @@ def test_tables_present_default_names_only_the_required_tables(conn, tmp_path):
         _create_old_schema(old)
         assert store.tables_present(old) == {table: True for table in store.TABLES}
         assert store.tables_present(old, store.ALL_TABLES) == {
-            "provider_requests": True, "provider_turns": True, "provider_quota": True, "provider_blobs": False}
+            "provider_requests": True, "provider_turns": True, "provider_quota": True, "provider_blobs": False,
+            "provider_transcript_steps": False, "provider_transcript_sessions": False}
     finally:
         old.close()
 

@@ -10,6 +10,8 @@ and every row carries a ``provider`` tag (e.g. ``"antigravity-cli"``).
 came later: a database migrated before them keeps capturing, with the rows
 written to the columns that exist (``request_columns_present`` and
 ``log_request(available_columns=...)``).
+``TRANSCRIPT_TABLES`` belong to the transcript collector
+(``llm_relay.antigravity.ingest``), not to the relay: it checks them itself.
 
 Backends follow ``llm_relay.proxy.db``: SQLite gets its schema from
 ``ensure_schema`` (``SQLITE_SCHEMA`` plus ``ALTER TABLE ... ADD COLUMN`` for
@@ -38,7 +40,10 @@ TABLES = ("provider_requests", "provider_turns", "provider_quota")
 # Used when present, never required: listing provider_blobs in TABLES would stop all capture
 # until the migration ran.
 OPTIONAL_TABLES = ("provider_blobs",)
-ALL_TABLES = TABLES + OPTIONAL_TABLES
+# Written only by the transcript collector (llm_relay.antigravity.ingest), which reads the files
+# agy writes itself; the relay neither needs nor touches them.
+TRANSCRIPT_TABLES = ("provider_transcript_steps", "provider_transcript_sessions")
+ALL_TABLES = TABLES + OPTIONAL_TABLES + TRANSCRIPT_TABLES
 
 # Single source for both dialects: (column, SQLite type, PostgreSQL type) in table order.
 # SQLITE_SCHEMA and PG_DDL are generated from it, so the two cannot drift apart.
@@ -142,6 +147,55 @@ _COLUMNS: Dict[str, List[Tuple[str, str, str]]] = {
         ("size_bytes", "INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"),  # canonical JSON bytes
         ("body", "TEXT", "JSONB"),
     ],
+    # One row per line of agy's transcript_full.jsonl, keyed by (provider, session_id, step_index).
+    # Token columns stay NULL when the line has no such key (only model calls and compactions do).
+    "provider_transcript_steps": [
+        ("id", _ID_SQLITE, _ID_PG),
+        ("ts", "REAL NOT NULL", "TIMESTAMPTZ NOT NULL"),  # the step's created_at
+        ("provider", "TEXT NOT NULL", "TEXT NOT NULL"),
+        ("session_id", "TEXT NOT NULL", "TEXT NOT NULL"),
+        ("step_index", "INTEGER NOT NULL", "INTEGER NOT NULL"),
+        ("source", "TEXT", "TEXT"),
+        ("step_type", "TEXT", "TEXT"),
+        ("status", "TEXT", "TEXT"),
+        ("model", "TEXT", "TEXT"),
+        ("input_tokens", "INTEGER", "INTEGER"),
+        ("cache_read", "INTEGER", "INTEGER"),
+        ("output_tokens", "INTEGER", "INTEGER"),  # answer + thinking: the file does not split them
+        ("content", "TEXT", "TEXT"),
+        ("thinking", "TEXT", "TEXT"),
+        ("error", "TEXT", "TEXT"),
+        ("tool_calls", "TEXT", "JSONB"),
+        ("media", "TEXT", "JSONB"),
+        ("extra", "TEXT", "JSONB"),  # keys the collector does not know
+        ("line_sha256", "TEXT NOT NULL", "TEXT NOT NULL"),  # of the raw line: a changed line updates the row
+        ("ingested_at", "REAL NOT NULL", "TIMESTAMPTZ NOT NULL"),
+    ],
+    # One row per agy conversation: metadata from conversation_summaries.db and the collector's cursor.
+    "provider_transcript_sessions": [
+        ("id", _ID_SQLITE, _ID_PG),
+        ("ts", "REAL NOT NULL", "TIMESTAMPTZ NOT NULL"),  # first written
+        ("provider", "TEXT NOT NULL", "TEXT NOT NULL"),
+        ("session_id", "TEXT NOT NULL", "TEXT NOT NULL"),
+        ("parent_session_id", "TEXT", "TEXT"),
+        ("nesting_depth", "INTEGER", "INTEGER"),
+        ("summary_step_count", "INTEGER", "INTEGER"),
+        ("agent_name", "TEXT", "TEXT"),
+        ("title", "TEXT", "TEXT"),
+        ("preview", "TEXT", "TEXT"),
+        ("workspace_uris", "TEXT", "TEXT"),
+        ("status", "TEXT", "TEXT"),
+        ("conv_source", "TEXT", "TEXT"),
+        ("last_modified_time", "TEXT", "TEXT"),
+        ("last_user_input_time", "TEXT", "TEXT"),
+        ("meta_sha256", "TEXT", "TEXT"),
+        ("steps", "INTEGER", "INTEGER"),
+        ("first_step_ts", "REAL", "TIMESTAMPTZ"),
+        ("last_step_ts", "REAL", "TIMESTAMPTZ"),
+        ("file_size", "INTEGER", "BIGINT"),  # stat of the file last read to the end
+        ("file_mtime_ns", "INTEGER", "BIGINT"),
+        ("updated_at", "REAL NOT NULL", "TIMESTAMPTZ NOT NULL"),
+    ],
 }
 
 _DIALECT_TYPE_INDEX = {"sqlite": 1, "pg": 2}
@@ -156,9 +210,14 @@ INDEXES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("idx_provider_turns_ts", "provider_turns", ("ts",)),
     ("idx_provider_quota_bucket", "provider_quota", ("provider", "bucket_id", "ts")),
     ("idx_provider_blobs_key", "provider_blobs", ("provider", "kind", "sha256")),
+    ("idx_provider_tsteps_key", "provider_transcript_steps", ("provider", "session_id", "step_index")),
+    ("idx_provider_tsteps_ts", "provider_transcript_steps", ("ts",)),
+    ("idx_provider_tsessions_key", "provider_transcript_sessions", ("provider", "session_id")),
+    ("idx_provider_tsessions_last", "provider_transcript_sessions", ("last_step_ts",)),
 )
-# log_blob's ON CONFLICT / INSERT OR IGNORE depend on this one being unique.
-UNIQUE_INDEXES = frozenset({"idx_provider_blobs_key"})
+# log_blob's ON CONFLICT / INSERT OR IGNORE depend on idx_provider_blobs_key being unique; the two
+# transcript keys make a second collector's duplicate INSERT fail instead of adding a row.
+UNIQUE_INDEXES = frozenset({"idx_provider_blobs_key", "idx_provider_tsteps_key", "idx_provider_tsessions_key"})
 
 
 def column_defs(table: str, dialect: str) -> List[Tuple[str, str]]:

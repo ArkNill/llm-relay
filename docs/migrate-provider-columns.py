@@ -1,9 +1,10 @@
 """Bring the provider_* tables of a PostgreSQL store up to the current schema (2026-11-27).
 
 Adds what ``llm_relay.antigravity.store`` defines and the database lacks, in this
-order: missing tables (``provider_blobs``), missing columns of existing tables
-(the 15 ``NEW_REQUEST_COLUMNS`` of ``provider_requests``), missing indexes
-(``idx_provider_blobs_key``, unique). Every statement comes from the store
+order: missing tables (``provider_blobs``, the two ``TRANSCRIPT_TABLES``),
+missing columns of existing tables (the 15 ``NEW_REQUEST_COLUMNS`` of
+``provider_requests``), missing indexes (``idx_provider_blobs_key`` and the
+transcript tables' keys, unique; their two plain indexes). Every statement comes from the store
 (``PG_DDL``, ``column_defs``), so the result matches what the relay creates on
 SQLite. ``plan()`` builds the list from the observed schema and can be tested
 without a database.
