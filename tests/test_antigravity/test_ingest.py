@@ -644,6 +644,153 @@ def test_missing_quota_snapshot_is_silent(conn, home, tmp_path, caplog, monkeypa
     assert _pass(conn, home, quota=True)["quota_rows"] == 3  # the env path is the default
 
 
+# ── CLI ──
+
+
+@pytest.fixture
+def cli_db(tmp_path, monkeypatch):
+    """main() opens and closes its own connection: hand it a fresh one on a tmp file each time."""
+    path = tmp_path / "cli.db"
+
+    def open_conn():
+        connection = get_conn(path)
+        store.ensure_schema(connection)
+        return connection
+
+    monkeypatch.setattr(ingest, "_open_conn", open_conn)
+    monkeypatch.setenv("LLM_RELAY_AGY_QUOTA_SNAPSHOT", str(tmp_path / "no-snapshot.json"))
+    return path
+
+
+def test_main_runs_one_pass_and_prints_one_line(cli_db, home, capsys):
+    _write_transcript(home, SID_A, SIX_TYPES)
+    _make_summaries(home, [_summary_row(SID_A)])
+    assert ingest.main(["--root", str(home)]) == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert len(out) == 1 and out[0].startswith("agy-ingest: files=1 read=1 changed=1 steps +6 ~0 sessions 1 ")
+    for part in ("quota +0", "bad=0", "dup=0", "missing=0", "partial=0", "unknown_types=0", "unknown_keys=0",
+                 "summaries_error=0", "quota_errors=0", "errors=0"):
+        assert part in out[0], part
+    connection = get_conn(cli_db)
+    try:
+        assert len(_steps(connection)) == 6
+        assert _rows(connection, "provider_transcript_sessions")[0]["title"] == "합성 제목"
+    finally:
+        connection.close()
+
+
+def test_main_root_from_the_environment_json_and_quiet(cli_db, home, capsys, monkeypatch):
+    monkeypatch.setenv("LLM_RELAY_AGY_HOME", str(home))
+    _write_transcript(home, SID_A, SIX_TYPES[:2])
+    assert ingest.main(["--json", "--no-summaries", "-q"]) == 0
+    counters = json.loads(capsys.readouterr().out)
+    assert set(counters) == set(ingest.COUNTERS) | {"elapsed_s", "dry_run"}
+    assert (counters["steps_inserted"], counters["dry_run"]) == (2, False)
+    assert ingest.main(["--no-summaries", "-q"]) == 0  # nothing new: a quiet pass prints nothing
+    assert capsys.readouterr().out == ""
+    assert ingest.main(["--no-summaries"]) == 0
+    assert capsys.readouterr().out.startswith("agy-ingest: files=1 read=0 ")
+
+
+def test_main_dry_run_writes_nothing(cli_db, home, capsys):
+    _write_transcript(home, SID_A, SIX_TYPES)
+    assert ingest.main(["--root", str(home), "--dry-run", "--no-summaries"]) == 0
+    assert capsys.readouterr().out.startswith("agy-ingest (dry run): files=1 read=1 changed=1 steps +6 ")
+    connection = get_conn(cli_db)
+    try:
+        assert all(connection.execute("SELECT count(*) FROM {}".format(t)).fetchone()[0] == 0
+                   for t in store.TRANSCRIPT_TABLES)
+    finally:
+        connection.close()
+
+
+def test_main_exits_1_when_the_pass_counted_errors(cli_db, home, monkeypatch, capsys):
+    monkeypatch.setattr(ingest, "run_pass", lambda *a, **k: dict(ingest.new_counters(), errors=2))
+    assert ingest.main(["--root", str(home)]) == 1
+    assert "errors=2" in capsys.readouterr().out
+
+
+def test_main_exits_3_without_writing_when_a_transcript_table_is_missing(tmp_path, home, monkeypatch, capsys):
+    path = tmp_path / "old.db"
+    opened = []
+
+    def old_store():  # a store migrated before the transcript tables
+        connection = get_conn(path)
+        for statement in store.SQLITE_SCHEMA.split(";"):
+            if "provider_transcript" not in statement and statement.strip():
+                connection.execute(statement)
+        connection.commit()
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(ingest, "_open_conn", old_store)
+    monkeypatch.setattr(ingest, "run_pass", lambda *a, **k: pytest.fail("must not run a pass"))
+    _write_transcript(home, SID_A, SIX_TYPES)
+    assert ingest.main(["--root", str(home)]) == 3
+    err = capsys.readouterr().err
+    assert "provider_transcript_steps, provider_transcript_sessions" in err
+    assert "docs/migrate-provider-tables.py --pg" in err and "--apply" in err
+    connection = get_conn(path)
+    try:
+        assert ingest.missing_tables(connection) == list(store.TRANSCRIPT_TABLES)
+        assert connection.execute("SELECT count(*) FROM provider_quota").fetchone()[0] == 0
+    finally:
+        connection.close()
+    assert len(opened) == 1
+
+
+@pytest.mark.parametrize("argv", [["--watch", "1"], ["--watch", "nan"], ["--bogus"], ["--watch"]])
+def test_main_usage_errors_exit_2(argv, capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        ingest.main(argv)
+    assert excinfo.value.code == 2
+    capsys.readouterr()
+
+
+def test_watch_keeps_going_after_a_failed_pass_and_stops_on_sigterm(monkeypatch, capsys, caplog):
+    import signal
+
+    monkeypatch.setattr(ingest, "MIN_WATCH_SECONDS", 0.0)
+    calls = []
+
+    def one_pass(args, should_stop=None):
+        calls.append(should_stop())
+        if len(calls) == 1:
+            raise RuntimeError("synthetic failure with a body that must not be logged")
+        os.kill(os.getpid(), signal.SIGTERM)  # the handler main installed turns this into a stop request
+        return [], dict(ingest.new_counters(), steps_inserted=1)
+
+    monkeypatch.setattr(ingest, "_one_pass", one_pass)
+    before = signal.getsignal(signal.SIGTERM)
+    with caplog.at_level("WARNING", logger="llm-relay.agy-ingest"):
+        assert ingest.main(["--watch", "0.01"]) == 0
+    assert calls == [False, False]  # two passes, no stop requested before either
+    assert "pass failed (RuntimeError)" in caplog.text and "synthetic failure" not in caplog.text
+    assert "steps +1" in capsys.readouterr().out
+    assert signal.getsignal(signal.SIGTERM) == before  # handlers restored
+
+
+def test_watch_exits_3_when_the_tables_are_missing(monkeypatch, capsys):
+    monkeypatch.setattr(ingest, "MIN_WATCH_SECONDS", 0.0)
+    monkeypatch.setattr(ingest, "_one_pass", lambda args, should_stop=None: (["provider_transcript_steps"],
+                                                                             ingest.new_counters()))
+    assert ingest.main(["--watch", "0.01"]) == 3
+    assert "missing table(s) provider_transcript_steps" in capsys.readouterr().err
+
+
+def test_should_stop_ends_the_pass_after_the_current_file(conn, home):
+    for session_id in (SID_A, SID_B, SID_SUB):
+        _write_transcript(home, session_id, SIX_TYPES[:1])
+    asked = []
+
+    def should_stop():
+        asked.append(1)
+        return len(asked) > 1
+
+    counters = ingest.run_pass(conn, home, should_stop=should_stop)
+    assert (counters["files"], counters["steps_inserted"], counters["summaries_error"]) == (1, 1, 0)
+
+
 # ── Module hygiene ──
 
 

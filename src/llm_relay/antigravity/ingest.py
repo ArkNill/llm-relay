@@ -24,6 +24,17 @@ line without a newline is one agy is still writing: it is left for a later pass
 and the cursor stays where it was. Each file is parsed completely before any SQL
 runs for it, so no transaction is open during file I/O.
 
+Usage::
+
+    python -m llm_relay.antigravity.ingest                 # one pass, one summary line
+    python -m llm_relay.antigravity.ingest --watch 30 -q   # resident: a pass every 30 s, quiet when idle
+    python -m llm_relay.antigravity.ingest --full --dry-run --json
+
+The database is ``LLM_RELAY_DB`` (``llm_relay.proxy.db.get_conn``); SQLite gets
+the tables from ``store.ensure_schema``, PostgreSQL from
+``docs/migrate-provider-tables.py`` -- until then the collector exits 3 without
+writing. Exit 1 = the pass counted ``errors`` (a file is retried next pass).
+
 Logs carry session ids, step numbers, counts and exception type names only --
 never a body, a thinking summary or a tool argument (exception messages from a
 database can quote the values, so they are not logged either).
@@ -31,13 +42,17 @@ database can quote the values, so they are not logged either).
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import signal
 import sqlite3
+import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -589,3 +604,149 @@ def run_pass(
     counters["sessions_written"] = len(written)
     counters["elapsed_s"] = round(time.monotonic() - started, 3)
     return counters
+
+
+# ── CLI ──
+
+MIN_WATCH_SECONDS = 5.0
+EXIT_ERRORS = 1
+EXIT_USAGE = 2
+EXIT_NO_TABLES = 3
+_MIGRATE_HINT = 'create them with: python docs/migrate-provider-tables.py --pg "$LLM_RELAY_DB" --apply'
+
+
+def _open_conn() -> Any:
+    from llm_relay.proxy.db import get_conn  # lazy: importing it loads the repo env files
+
+    conn = get_conn()
+    if store._is_sqlite(conn):
+        store.ensure_schema(conn)
+    return conn
+
+
+def missing_tables(conn: Any) -> List[str]:
+    """``TRANSCRIPT_TABLES`` that do not exist (current schema on PostgreSQL)."""
+    return [table for table, present in store.tables_present(conn, store.TRANSCRIPT_TABLES).items() if not present]
+
+
+def format_summary(counters: Dict[str, Any], dry_run: bool = False) -> str:
+    """The one-line report of a pass: every counter, writes first."""
+    return (
+        "agy-ingest{dry}: files={files} read={files_read} changed={files_changed} "
+        "steps +{steps_inserted} ~{steps_updated} sessions {sessions_written} quota +{quota_rows} "
+        "bad={bad_lines} dup={dup_steps} missing={missing_in_file} partial={partial_tail} "
+        "unknown_types={unknown_types} unknown_keys={unknown_keys} summaries_error={summaries_error} "
+        "quota_errors={quota_errors} errors={errors} {elapsed_s:.2f}s"
+    ).format(dry=" (dry run)" if dry_run else "", **counters)
+
+
+def is_quiet(counters: Dict[str, Any]) -> bool:
+    """Nothing written, nothing to warn about (an incomplete last line is normal for a running conversation)."""
+    return not any(counters[name] for name in WRITE_COUNTERS + WARNING_COUNTERS)
+
+
+def _one_pass(args: Any, should_stop: Optional[Callable[[], bool]] = None) -> Tuple[List[str], Dict[str, Any]]:
+    """Open a connection, check the tables, run one pass, close. ``(missing tables, counters)``."""
+    conn = _open_conn()
+    try:
+        missing = missing_tables(conn)
+        if missing:
+            return missing, new_counters()
+        # Resolved after the connection: importing llm_relay.proxy.db loads the repo env files first.
+        root = Path(args.root).expanduser() if args.root else default_root()
+        counters = run_pass(conn, root, full=args.full, sessions=args.sessions, dry_run=args.dry_run,
+                            summaries=not args.no_summaries, quota=not args.no_quota, should_stop=should_stop)
+        return [], counters
+    finally:
+        conn.close()
+
+
+def _report(counters: Dict[str, Any], args: Any) -> None:
+    if args.quiet and is_quiet(counters):
+        return
+    if args.json:
+        print(json.dumps(dict(counters, dry_run=bool(args.dry_run)), sort_keys=False), flush=True)
+    else:
+        print(format_summary(counters, args.dry_run), flush=True)
+
+
+def _report_missing(missing: List[str]) -> None:
+    print("agy-ingest: missing table(s) {}; nothing was written. {}".format(", ".join(missing), _MIGRATE_HINT),
+          file=sys.stderr)
+
+
+def _watch(args: Any) -> int:
+    stop = threading.Event()
+
+    def _request_stop(signum: int, frame: Any) -> None:
+        stop.set()
+
+    previous = {}
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[sig] = signal.signal(sig, _request_stop)
+        except ValueError:  # not the main thread: no handlers, the loop still runs
+            pass
+    try:
+        while not stop.is_set():
+            try:
+                missing, counters = _one_pass(args, should_stop=stop.is_set)
+            except Exception as exc:
+                logger.warning("pass failed (%s); next pass in %s s", type(exc).__name__, args.watch)
+            else:
+                if missing:
+                    _report_missing(missing)
+                    return EXIT_NO_TABLES
+                _report(counters, args)
+            stop.wait(args.watch)
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    return 0
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m llm_relay.antigravity.ingest",
+        description="Collect agy's own transcripts, conversation list and quota snapshot into the provider_* "
+                    "tables (reads the agy home, writes only the database).")
+    parser.add_argument("--watch", type=float, metavar="SECONDS",
+                        help="repeat every SECONDS (at least {:g}); SIGTERM / SIGINT finish the current file "
+                             "and exit 0".format(MIN_WATCH_SECONDS))
+    parser.add_argument("--root", help="agy home (default: $LLM_RELAY_AGY_HOME or {})".format(DEFAULT_HOME))
+    parser.add_argument("--session", dest="sessions", action="append", metavar="ID",
+                        help="only this conversation id (repeatable)")
+    parser.add_argument("--full", action="store_true", help="read every transcript, even unchanged ones")
+    parser.add_argument("--dry-run", action="store_true", help="only SELECT; count what would be written")
+    parser.add_argument("--no-quota", action="store_true", help="skip the quota snapshot")
+    parser.add_argument("--no-summaries", action="store_true", help="skip conversation_summaries.db")
+    parser.add_argument("--json", action="store_true", help="print the counters as one JSON line")
+    parser.add_argument("-q", "--quiet", action="store_true",
+                        help="print nothing for a pass that wrote nothing and has nothing to warn about")
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Exit 0 = done, 1 = the (last) pass had errors, 2 = usage, 3 = a transcript table is missing."""
+    parser = _parser()
+    args = parser.parse_args(argv)  # exits 2 on a usage error
+    if args.watch is not None and not args.watch >= MIN_WATCH_SECONDS:
+        parser.error("--watch takes at least {:g} seconds".format(MIN_WATCH_SECONDS))
+    if not logging.getLogger().handlers:
+        logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if args.watch is not None:
+        return _watch(args)
+    try:
+        missing, counters = _one_pass(args)
+    except Exception as exc:
+        logger.error("pass failed (%s)", type(exc).__name__)
+        return EXIT_ERRORS
+    if missing:
+        _report_missing(missing)
+        return EXIT_NO_TABLES
+    _report(counters, args)
+    return EXIT_ERRORS if counters["errors"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
