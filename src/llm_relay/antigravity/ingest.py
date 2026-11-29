@@ -781,6 +781,9 @@ def run_pass(
 # ── CLI ──
 
 MIN_WATCH_SECONDS = 5.0
+# --watch -q: a pass whose non-zero counters equal those of the last printed pass is printed again only
+# after this long (a failure that repeats every pass must not fill the journal); any change prints at once.
+REPEAT_REPORT_SECONDS = 600.0
 EXIT_ERRORS = 1
 EXIT_USAGE = 2
 EXIT_NO_TABLES = 3
@@ -792,7 +795,11 @@ def _open_conn() -> Any:
 
     conn = get_conn()
     if store._is_sqlite(conn):
-        store.ensure_schema(conn)
+        try:
+            store.ensure_schema(conn)
+        except Exception:
+            conn.close()  # a resident --watch must not leak a connection per failed pass
+            raise
     return conn
 
 
@@ -836,9 +843,16 @@ def _one_pass(args: Any, should_stop: Optional[Callable[[], bool]] = None,
         conn.close()
 
 
-def _report(counters: Dict[str, Any], args: Any) -> None:
+def _report(counters: Dict[str, Any], args: Any, last: Optional[Dict[str, Any]] = None) -> None:
+    """Print a pass. ``last`` (kept by ``--watch``) remembers the last printed pass for ``-q``."""
     if args.quiet and is_quiet(counters):
         return
+    if args.quiet and last is not None:
+        signature = {name: value for name, value in counters.items() if name != "elapsed_s" and value}
+        now = _monotonic()
+        if signature == last.get("signature") and now - last["at"] < REPEAT_REPORT_SECONDS:
+            return
+        last["signature"], last["at"] = signature, now
     if args.json:
         print(json.dumps(dict(counters, dry_run=bool(args.dry_run)), sort_keys=False), flush=True)
     else:
@@ -853,6 +867,7 @@ def _report_missing(missing: List[str]) -> None:
 def _watch(args: Any) -> int:
     stop = threading.Event()
     state: Dict[str, Any] = {}  # kept across passes: lets an unchanged conversation list be skipped
+    last_report: Dict[str, Any] = {}
 
     def _request_stop(signum: int, frame: Any) -> None:
         stop.set()
@@ -873,7 +888,7 @@ def _watch(args: Any) -> int:
                 if missing:
                     _report_missing(missing)
                     return EXIT_NO_TABLES
-                _report(counters, args)
+                _report(counters, args, last_report)
             stop.wait(args.watch)
     finally:
         for sig, handler in previous.items():
@@ -898,7 +913,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-summaries", action="store_true", help="skip conversation_summaries.db")
     parser.add_argument("--json", action="store_true", help="print the counters as one JSON line")
     parser.add_argument("-q", "--quiet", action="store_true",
-                        help="print nothing for a pass that wrote nothing and has nothing to warn about")
+                        help="print nothing for a pass that wrote nothing and has nothing to warn about; with "
+                             "--watch, repeat a pass like the last printed one only every 10 minutes")
     return parser
 
 
@@ -906,7 +922,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     """Exit 0 = done, 1 = the (last) pass had errors, 2 = usage, 3 = a transcript table is missing."""
     parser = _parser()
     args = parser.parse_args(argv)  # exits 2 on a usage error
-    if args.watch is not None and not args.watch >= MIN_WATCH_SECONDS:
+    if args.watch is not None and not (math.isfinite(args.watch) and args.watch >= MIN_WATCH_SECONDS):
         parser.error("--watch takes at least {:g} seconds".format(MIN_WATCH_SECONDS))
     if not logging.getLogger().handlers:
         logging.basicConfig(level=logging.WARNING, format="%(asctime)s %(levelname)s %(name)s: %(message)s")

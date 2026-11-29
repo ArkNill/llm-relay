@@ -1065,7 +1065,8 @@ def test_main_exits_3_without_writing_when_a_transcript_table_is_missing(tmp_pat
     assert len(opened) == 1
 
 
-@pytest.mark.parametrize("argv", [["--watch", "1"], ["--watch", "nan"], ["--bogus"], ["--watch"]])
+@pytest.mark.parametrize("argv", [["--watch", "1"], ["--watch", "nan"], ["--bogus"], ["--watch"],
+                                  ["--watch", "inf"], ["--watch", "-inf"], ["--watch", "1e309"]])
 def test_main_usage_errors_exit_2(argv, capsys):
     with pytest.raises(SystemExit) as excinfo:
         ingest.main(argv)
@@ -1115,6 +1116,58 @@ def test_should_stop_ends_the_pass_after_the_current_file(conn, home):
 
     counters = ingest.run_pass(conn, home, should_stop=should_stop)
     assert (counters["files"], counters["steps_inserted"], counters["summaries_error"]) == (1, 1, 0)
+
+
+def _watch_with_passes(monkeypatch, results, clock):
+    """Run main(--watch) over the given pass results (fake monotonic times), SIGTERM after the last."""
+    import signal
+
+    monkeypatch.setattr(ingest, "MIN_WATCH_SECONDS", 0.0)
+    monkeypatch.setattr(ingest, "_monotonic", lambda: next(clock))
+    pending = list(results)
+
+    def one_pass(args, should_stop=None, state=None):
+        counters = pending.pop(0)
+        if not pending:
+            os.kill(os.getpid(), signal.SIGTERM)
+        return [], dict(ingest.new_counters(), files=74, **counters)
+
+    monkeypatch.setattr(ingest, "_one_pass", one_pass)
+
+
+def test_watch_quiet_prints_an_unchanged_failing_pass_once_per_ten_minutes(monkeypatch, capsys):
+    same = {"errors": 1, "files_read": 1, "files_changed": 1}
+    _watch_with_passes(monkeypatch, [same, same, same, same, dict(same, errors=2), dict(same, errors=2)],
+                       iter([0.0, 30.0, 599.0, 600.0, 610.0, 640.0]))
+    assert ingest.main(["--watch", "0.01", "-q"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [line.split(" errors=")[1].split()[0] for line in lines] == ["1", "1", "2"]  # t=0, t=600, the change
+
+
+def test_watch_without_quiet_prints_every_pass(monkeypatch, capsys):
+    same = {"errors": 1}
+    _watch_with_passes(monkeypatch, [same, same, same], iter([0.0, 1.0, 2.0]))
+    assert ingest.main(["--watch", "0.01"]) == 0
+    assert len(capsys.readouterr().out.splitlines()) == 3
+
+
+def test_open_conn_closes_the_connection_when_ensure_schema_fails(tmp_path, monkeypatch):
+    closed = []
+
+    class Recording(sqlite3.Connection):
+        def close(self):
+            closed.append(True)
+            super().close()
+
+    monkeypatch.setattr(db, "get_conn", lambda: sqlite3.connect(str(tmp_path / "x.db"), factory=Recording))
+
+    def broken(connection):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(store, "ensure_schema", broken)
+    with pytest.raises(sqlite3.OperationalError):
+        ingest._open_conn()
+    assert closed == [True]
 
 
 # ── Module hygiene ──
