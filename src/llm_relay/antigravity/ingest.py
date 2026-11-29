@@ -35,6 +35,27 @@ the tables from ``store.ensure_schema``, PostgreSQL from
 ``docs/migrate-provider-tables.py`` -- until then the collector exits 3 without
 writing. Exit 1 = the pass counted ``errors`` (a file is retried next pass).
 
+Counters of a pass (``run_pass``'s result; ``--json`` prints them with ``dry_run``;
+with ``--dry-run`` the write counters are what would have been written):
+
+- ``files`` transcripts found · ``files_read`` read this pass · ``files_changed``
+  whose (size, mtime_ns) differed from the stored cursor (``--full`` reads the
+  others too, so ``files_read`` can be larger).
+- ``steps_inserted`` / ``steps_updated`` step rows · ``sessions_written`` distinct
+  conversation rows written (cursor or metadata) · ``quota_rows`` quota rows.
+- ``bad_lines`` complete lines that are not a JSON object with an integer
+  ``step_index`` · ``dup_steps`` step numbers seen twice in one file (the later
+  line is kept) · ``missing_in_file`` stored steps the file no longer has (kept)
+  · ``partial_tail`` files ending in a line still being written.
+- ``unknown_types`` steps whose ``type`` is not one of ``KNOWN_TYPES`` ·
+  ``unknown_keys`` keys outside ``KNOWN_KEYS`` or with a value of an unexpected
+  type (both stored in the row, ``extra`` for the keys): a change of agy's format.
+- ``summaries_error`` conversation_summaries.db could not be read ·
+  ``quota_errors`` the quota snapshot was unusable · ``errors`` failed database
+  work: a transcript whose rows did not all go in keeps its cursor and is
+  retried, a failed metadata or quota write is retried next pass.
+- ``elapsed_s`` wall time of the pass.
+
 Logs carry session ids, step numbers, counts and exception type names only --
 never a body, a thinking summary or a tool argument (exception messages from a
 database can quote the values, so they are not logged either).
