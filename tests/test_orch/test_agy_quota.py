@@ -498,6 +498,48 @@ class TestExecutePreflight:
         assert result.quota["after"]["gemini-5h"]["remaining_pct"] == 45.0
         assert result.quota["used_pct"] == {"gemini-weekly": 1.0, "gemini-5h": 5.0}
 
+    @staticmethod
+    def _in(hours: float) -> str:
+        return (datetime.now(timezone.utc) + timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    @staticmethod
+    def _pool(weekly: float, five_h: float, weekly_reset: str, five_h_reset: str) -> str:
+        return _envelope({"gemini-weekly": weekly, "gemini-5h": five_h},
+                         {"gemini-weekly": weekly_reset, "gemini-5h": five_h_reset})
+
+    def test_after_query_leaves_out_a_bucket_from_another_pool(self, monkeypatch):
+        # agy shows one quota pool per /usage call; another pool has the same bucket ids and another reset time
+        monkeypatch.setenv("LLM_RELAY_AGY_QUOTA_AFTER_MIN_S", "0")
+        weekly = self._in(120)
+        first = self._pool(0.8, 0.5, weekly, self._in(3))
+        other = self._pool(0.79, 0.95, weekly, self._in(4))
+        result = self._run(_Runner([_proc(first), _proc(other)]))
+        assert result.success is True
+        assert result.quota["after"]["gemini-5h"]["remaining_pct"] == 95.0
+        assert result.quota["used_pct"] == {"gemini-weekly": 1.0}
+        assert result.quota["after_note"] == (
+            "used_pct left out for gemini-5h: the reset time changed between the two readings "
+            "(another quota pool or a new window)"
+        )
+
+    def test_after_query_leaves_out_every_bucket_when_both_moved(self, monkeypatch):
+        monkeypatch.setenv("LLM_RELAY_AGY_QUOTA_AFTER_MIN_S", "0")
+        first = self._pool(0.6, 0.9, self._in(100), self._in(2))
+        other = self._pool(0.98, 0.92, self._in(150), self._in(4))
+        result = self._run(_Runner([_proc(first), _proc(other)]))
+        assert result.quota["used_pct"] == {}
+        assert result.quota["after_note"].startswith("used_pct left out for gemini-5h, gemini-weekly: ")
+
+    def test_after_query_counts_a_window_that_opened_during_the_call(self, monkeypatch):
+        # an unused bucket reports the 1970 epoch as its reset time; the call itself opens the window
+        monkeypatch.setenv("LLM_RELAY_AGY_QUOTA_AFTER_MIN_S", "0")
+        weekly = self._in(120)
+        first = self._pool(0.8, 1.0, weekly, _EPOCH)
+        opened = self._pool(0.79, 0.97, weekly, self._in(5))
+        result = self._run(_Runner([_proc(first), _proc(opened)]))
+        assert result.quota["used_pct"] == {"gemini-weekly": 1.0, "gemini-5h": 3.0}
+        assert "after_note" not in result.quota
+
     def test_after_query_failure_is_noted(self, monkeypatch):
         monkeypatch.setenv("LLM_RELAY_AGY_QUOTA_AFTER_MIN_S", "0")
         runner = _Runner([_proc(_HEALTHY), subprocess.TimeoutExpired(cmd=["agy"], timeout=45)])

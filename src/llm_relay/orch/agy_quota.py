@@ -10,6 +10,13 @@ agy updates itself often and the /usage shape may change between versions, so
 every function here returns a reason instead of raising: a failed or unreadable
 query must never block a delegation (fail-open).
 
+agy keeps separate quota pools for different model classes under the same bucket
+ids, and /usage shows one pool per call -- a ``--model`` argument does not select
+it (seen with agy 1.5.20). The reading can therefore belong to another pool than
+the call's model, and nothing here can pick the pool; the pools differ only in
+their reset time. The executor uses that to keep two pools out of one difference
+(``used_pct``), but the verdict itself is as good as the pool agy chose to show.
+
 Settings are read from the environment on every call (not frozen at import) so a
 long-lived MCP process picks up changes, like the other ``LLM_RELAY_AGY_*``
 variables:
