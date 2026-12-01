@@ -138,31 +138,77 @@ class TestProbes:
         with patch("llm_relay.orch.discovery.os.path.isfile", return_value=True):
             assert _probe_gemini("/usr/bin/gemini") is True
 
+    # Without a non-empty token file the probe asks agy for /usage. Every test patches
+    # fetch_usage so no real agy (agyGt/agy are on PATH here) is started.
+    _FETCH = "llm_relay.orch.discovery.agy_quota.fetch_usage"
+    _SIGNED_OUT = (None, "not signed in")
+
     def test_probe_antigravity_no_file(self, tmp_path):
         missing = tmp_path / "antigravity-oauth-token"
         with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(missing)):
-            assert _probe_antigravity("/usr/bin/agy") is False
+            with patch(self._FETCH, return_value=self._SIGNED_OUT) as fetch:
+                assert _probe_antigravity("/usr/bin/agy") is False
+        fetch.assert_called_once()
 
     def test_probe_antigravity_empty_file(self, tmp_path):
         token = tmp_path / "antigravity-oauth-token"
         token.write_text("")
         with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(token)):
-            assert _probe_antigravity("/usr/bin/agy") is False
+            with patch(self._FETCH, return_value=self._SIGNED_OUT) as fetch:
+                assert _probe_antigravity("/usr/bin/agy") is False
+        fetch.assert_called_once()
 
     def test_probe_antigravity_non_empty_file(self, tmp_path):
         token = tmp_path / "antigravity-oauth-token"
         token.write_text("x")
         with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(token)):
-            assert _probe_antigravity("/usr/bin/agy") is True
+            with patch(self._FETCH) as fetch:
+                assert _probe_antigravity("/usr/bin/agy") is True
+        fetch.assert_not_called()
 
     def test_probe_antigravity_directory_is_not_a_token(self, tmp_path):
         with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(tmp_path)):
-            assert _probe_antigravity("/usr/bin/agy") is False
+            with patch(self._FETCH, return_value=self._SIGNED_OUT) as fetch:
+                assert _probe_antigravity("/usr/bin/agy") is False
+        fetch.assert_called_once()
 
     def test_probe_antigravity_os_error(self, tmp_path):
         with patch("llm_relay.orch.discovery.os.path.isfile", return_value=True):
             with patch("llm_relay.orch.discovery.os.path.getsize", side_effect=OSError("denied")):
+                with patch(self._FETCH, return_value=self._SIGNED_OUT) as fetch:
+                    assert _probe_antigravity("/usr/bin/agy") is False
+        fetch.assert_called_once()
+
+    def test_probe_antigravity_keyring_sign_in_via_usage(self, tmp_path):
+        missing = tmp_path / "antigravity-oauth-token"
+        buckets = [{"id": "gemini-5h", "remaining_fraction": 0.5}]
+        with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(missing)):
+            with patch(self._FETCH, return_value=(buckets, None)) as fetch:
+                assert _probe_antigravity("/usr/bin/agy") is True
+        fetch.assert_called_once()
+
+    def test_probe_antigravity_empty_bucket_list_is_signed_in(self, tmp_path):
+        missing = tmp_path / "antigravity-oauth-token"
+        with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(missing)):
+            with patch(self._FETCH, return_value=([], None)) as fetch:
+                assert _probe_antigravity("/usr/bin/agy") is True
+        fetch.assert_called_once()
+
+    def test_probe_antigravity_usage_gets_binary_and_timeout(self, tmp_path):
+        from llm_relay.orch.discovery import _AGY_USAGE_PROBE_TIMEOUT_S
+        missing = tmp_path / "antigravity-oauth-token"
+        with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(missing)):
+            with patch(self._FETCH, return_value=([], None)) as fetch:
+                _probe_antigravity("/home/u/bin/agyGt")
+        fetch.assert_called_once_with("/home/u/bin/agyGt", timeout=_AGY_USAGE_PROBE_TIMEOUT_S)
+        assert _AGY_USAGE_PROBE_TIMEOUT_S == 20
+
+    def test_probe_antigravity_usage_exception_is_signed_out(self, tmp_path):
+        missing = tmp_path / "antigravity-oauth-token"
+        with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(missing)):
+            with patch(self._FETCH, side_effect=RuntimeError("boom")) as fetch:
                 assert _probe_antigravity("/usr/bin/agy") is False
+        fetch.assert_called_once()
 
     def test_probe_auth_dispatches_antigravity(self):
         from llm_relay.orch.discovery import _probe_auth

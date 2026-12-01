@@ -10,6 +10,8 @@ and every row carries a ``provider`` tag (e.g. ``"antigravity-cli"``).
 came later: a database migrated before them keeps capturing, with the rows
 written to the columns that exist (``request_columns_present`` and
 ``log_request(available_columns=...)``).
+``TRANSCRIPT_TABLES`` belong to the transcript collector
+(``llm_relay.antigravity.ingest``), not to the relay: it checks them itself.
 
 Backends follow ``llm_relay.proxy.db``: SQLite gets its schema from
 ``ensure_schema`` (``SQLITE_SCHEMA`` plus ``ALTER TABLE ... ADD COLUMN`` for
@@ -31,6 +33,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 # Capture pauses while one of these is missing (the app checks them before every job).
@@ -38,7 +41,10 @@ TABLES = ("provider_requests", "provider_turns", "provider_quota")
 # Used when present, never required: listing provider_blobs in TABLES would stop all capture
 # until the migration ran.
 OPTIONAL_TABLES = ("provider_blobs",)
-ALL_TABLES = TABLES + OPTIONAL_TABLES
+# Written only by the transcript collector (llm_relay.antigravity.ingest), which reads the files
+# agy writes itself; the relay neither needs nor touches them.
+TRANSCRIPT_TABLES = ("provider_transcript_steps", "provider_transcript_sessions")
+ALL_TABLES = TABLES + OPTIONAL_TABLES + TRANSCRIPT_TABLES
 
 # Single source for both dialects: (column, SQLite type, PostgreSQL type) in table order.
 # SQLITE_SCHEMA and PG_DDL are generated from it, so the two cannot drift apart.
@@ -142,6 +148,55 @@ _COLUMNS: Dict[str, List[Tuple[str, str, str]]] = {
         ("size_bytes", "INTEGER NOT NULL DEFAULT 0", "INTEGER NOT NULL DEFAULT 0"),  # canonical JSON bytes
         ("body", "TEXT", "JSONB"),
     ],
+    # One row per line of agy's transcript_full.jsonl, keyed by (provider, session_id, step_index).
+    # Token columns stay NULL when the line has no such key (only model calls and compactions do).
+    "provider_transcript_steps": [
+        ("id", _ID_SQLITE, _ID_PG),
+        ("ts", "REAL NOT NULL", "TIMESTAMPTZ NOT NULL"),  # the step's created_at
+        ("provider", "TEXT NOT NULL", "TEXT NOT NULL"),
+        ("session_id", "TEXT NOT NULL", "TEXT NOT NULL"),
+        ("step_index", "INTEGER NOT NULL", "INTEGER NOT NULL"),
+        ("source", "TEXT", "TEXT"),
+        ("step_type", "TEXT", "TEXT"),
+        ("status", "TEXT", "TEXT"),
+        ("model", "TEXT", "TEXT"),
+        ("input_tokens", "INTEGER", "INTEGER"),
+        ("cache_read", "INTEGER", "INTEGER"),
+        ("output_tokens", "INTEGER", "INTEGER"),  # answer + thinking: the file does not split them
+        ("content", "TEXT", "TEXT"),
+        ("thinking", "TEXT", "TEXT"),
+        ("error", "TEXT", "TEXT"),
+        ("tool_calls", "TEXT", "JSONB"),
+        ("media", "TEXT", "JSONB"),
+        ("extra", "TEXT", "JSONB"),  # keys the collector does not know
+        ("line_sha256", "TEXT NOT NULL", "TEXT NOT NULL"),  # of the raw line: a changed line updates the row
+        ("ingested_at", "REAL NOT NULL", "TIMESTAMPTZ NOT NULL"),
+    ],
+    # One row per agy conversation: metadata from conversation_summaries.db and the collector's cursor.
+    "provider_transcript_sessions": [
+        ("id", _ID_SQLITE, _ID_PG),
+        ("ts", "REAL NOT NULL", "TIMESTAMPTZ NOT NULL"),  # first written
+        ("provider", "TEXT NOT NULL", "TEXT NOT NULL"),
+        ("session_id", "TEXT NOT NULL", "TEXT NOT NULL"),
+        ("parent_session_id", "TEXT", "TEXT"),
+        ("nesting_depth", "INTEGER", "INTEGER"),
+        ("summary_step_count", "INTEGER", "INTEGER"),
+        ("agent_name", "TEXT", "TEXT"),
+        ("title", "TEXT", "TEXT"),
+        ("preview", "TEXT", "TEXT"),
+        ("workspace_uris", "TEXT", "TEXT"),
+        ("status", "TEXT", "TEXT"),
+        ("conv_source", "TEXT", "TEXT"),
+        ("last_modified_time", "TEXT", "TEXT"),
+        ("last_user_input_time", "TEXT", "TEXT"),
+        ("meta_sha256", "TEXT", "TEXT"),
+        ("steps", "INTEGER", "INTEGER"),
+        ("first_step_ts", "REAL", "TIMESTAMPTZ"),
+        ("last_step_ts", "REAL", "TIMESTAMPTZ"),
+        ("file_size", "INTEGER", "BIGINT"),  # stat of the file last read to the end
+        ("file_mtime_ns", "INTEGER", "BIGINT"),
+        ("updated_at", "REAL NOT NULL", "TIMESTAMPTZ NOT NULL"),
+    ],
 }
 
 _DIALECT_TYPE_INDEX = {"sqlite": 1, "pg": 2}
@@ -156,9 +211,14 @@ INDEXES: Tuple[Tuple[str, str, Tuple[str, ...]], ...] = (
     ("idx_provider_turns_ts", "provider_turns", ("ts",)),
     ("idx_provider_quota_bucket", "provider_quota", ("provider", "bucket_id", "ts")),
     ("idx_provider_blobs_key", "provider_blobs", ("provider", "kind", "sha256")),
+    ("idx_provider_tsteps_key", "provider_transcript_steps", ("provider", "session_id", "step_index")),
+    ("idx_provider_tsteps_ts", "provider_transcript_steps", ("ts",)),
+    ("idx_provider_tsessions_key", "provider_transcript_sessions", ("provider", "session_id")),
+    ("idx_provider_tsessions_last", "provider_transcript_sessions", ("last_step_ts",)),
 )
-# log_blob's ON CONFLICT / INSERT OR IGNORE depend on this one being unique.
-UNIQUE_INDEXES = frozenset({"idx_provider_blobs_key"})
+# log_blob's ON CONFLICT / INSERT OR IGNORE depend on idx_provider_blobs_key being unique; the two
+# transcript keys make a second collector's duplicate INSERT fail instead of adding a row.
+UNIQUE_INDEXES = frozenset({"idx_provider_blobs_key", "idx_provider_tsteps_key", "idx_provider_tsessions_key"})
 
 
 def column_defs(table: str, dialect: str) -> List[Tuple[str, str]]:
@@ -473,22 +533,40 @@ def log_turn(
     return _insert(conn, "provider_turns", values)
 
 
-def log_quota(conn: Any, *, provider: str, buckets: List[Dict[str, Any]]) -> int:
+def ts_value(conn: Any, epoch: float) -> Any:
+    """Epoch seconds as a ts column takes them: the float on SQLite, an aware UTC datetime on PostgreSQL."""
+    if _is_sqlite(conn):
+        return float(epoch)
+    return datetime.fromtimestamp(epoch, tz=timezone.utc)
+
+
+def ts_epoch(value: Any) -> Optional[float]:
+    """A stored ts as epoch seconds (PostgreSQL gives a datetime, SQLite the float); None stays None."""
+    if value is None:
+        return None
+    if hasattr(value, "timestamp"):
+        return float(value.timestamp())
+    return float(value)
+
+
+def log_quota(conn: Any, *, provider: str, buckets: List[Dict[str, Any]], ts: Optional[float] = None) -> int:
     """Insert one ``provider_quota`` row per bucket (one shared ts per snapshot). Returns rows inserted.
 
     Missing keys are stored as NULL; entries without a ``bucket_id`` (missing,
-    None or empty) and non-dict entries are skipped.
+    None or empty) and non-dict entries are skipped. ``ts`` (epoch seconds) is
+    the time the snapshot was taken, for a snapshot read later (the transcript
+    collector); None = now.
     """
     from llm_relay.proxy import db
 
-    ts = db._ts_now()
+    stamp = db._ts_now() if ts is None else ts_value(conn, ts)
     sql = "INSERT INTO provider_quota (ts, provider, {}) VALUES ({})".format(
         ", ".join(_QUOTA_FIELDS), ", ".join(["?"] * (len(_QUOTA_FIELDS) + 2)))
     inserted = 0
     for bucket in buckets or ():
         if not isinstance(bucket, dict) or not bucket.get("bucket_id"):
             continue
-        conn.execute(sql, (ts, provider) + tuple(bucket.get(field) for field in _QUOTA_FIELDS))
+        conn.execute(sql, (stamp, provider) + tuple(bucket.get(field) for field in _QUOTA_FIELDS))
         inserted += 1
     if inserted:
         conn.commit()
@@ -564,3 +642,146 @@ def get_latest_quota(conn: Any, provider: str) -> List[Dict[str, Any]]:
         (provider,),
     ).fetchall()
     return [dict(row) for row in rows]
+
+
+# ── Transcript collector (llm_relay.antigravity.ingest) ──
+
+# provider_transcript_steps columns written from one parsed line, besides the key (provider,
+# session_id, step_index). An UPDATE rewrites all of them.
+TRANSCRIPT_STEP_FIELDS = (
+    "ts", "source", "step_type", "status", "model", "input_tokens", "cache_read", "output_tokens",
+    "content", "thinking", "error", "tool_calls", "media", "extra", "line_sha256", "ingested_at",
+)
+_STEP_JSON_FIELDS = frozenset({"tool_calls", "media", "extra"})
+_STEP_TS_FIELDS = frozenset({"ts", "ingested_at"})
+# provider_transcript_sessions columns that come from conversation_summaries.db (meta_sha256 covers them).
+TRANSCRIPT_SESSION_META_FIELDS = (
+    "parent_session_id", "nesting_depth", "summary_step_count", "agent_name", "title", "preview",
+    "workspace_uris", "status", "conv_source", "last_modified_time", "last_user_input_time",
+)
+# The collector's cursor and step statistics of one conversation.
+TRANSCRIPT_SESSION_FILE_FIELDS = ("steps", "first_step_ts", "last_step_ts", "file_size", "file_mtime_ns")
+_SESSION_FIELDS = frozenset(TRANSCRIPT_SESSION_META_FIELDS + ("meta_sha256",) + TRANSCRIPT_SESSION_FILE_FIELDS)
+_SESSION_TS_FIELDS = frozenset({"first_step_ts", "last_step_ts"})
+
+
+def get_transcript_sessions(conn: Any, provider: str) -> Dict[str, Dict[str, Any]]:
+    """Stored conversations of a provider by session_id: meta_sha256 and the file fields, ts as stored."""
+    rows = conn.execute(
+        "SELECT session_id, meta_sha256, {} FROM provider_transcript_sessions WHERE provider = ?".format(
+            ", ".join(TRANSCRIPT_SESSION_FILE_FIELDS)),
+        (provider,),
+    ).fetchall()
+    return {row["session_id"]: dict(row) for row in rows}
+
+
+def get_transcript_step_hashes(conn: Any, provider: str, session_id: str) -> Dict[int, Tuple[str, Any]]:
+    """``{step_index: (line_sha256, ts)}`` of the stored steps of one conversation (ts as stored). One SELECT."""
+    rows = conn.execute(
+        "SELECT step_index, line_sha256, ts FROM provider_transcript_steps WHERE provider = ? AND session_id = ?",
+        (provider, session_id),
+    ).fetchall()
+    return {int(row["step_index"]): (row["line_sha256"], row["ts"]) for row in rows}
+
+
+def _step_params(conn: Any, step: Dict[str, Any], ingested_at: float) -> List[Any]:
+    """Parameter values of ``TRANSCRIPT_STEP_FIELDS`` for one parsed step (``ts`` in epoch seconds)."""
+    from llm_relay.proxy import db
+
+    params: List[Any] = []
+    for field in TRANSCRIPT_STEP_FIELDS:
+        if field == "ingested_at":
+            params.append(ts_value(conn, ingested_at))
+        elif field in _STEP_TS_FIELDS:
+            params.append(ts_value(conn, step[field]))
+        elif field in _STEP_JSON_FIELDS:
+            params.append(db._json_val(strip_nul(step.get(field))))
+        else:
+            value = step.get(field)
+            params.append(strip_nul(value) if isinstance(value, str) else value)
+    return params
+
+
+def write_transcript_steps(
+    conn: Any,
+    *,
+    provider: str,
+    session_id: str,
+    inserts: List[Dict[str, Any]],
+    updates: List[Dict[str, Any]],
+    ingested_at: float,
+) -> Tuple[int, int, List[Tuple[int, str]]]:
+    """INSERT ``inserts`` and UPDATE ``updates`` (whole rows, by step_index) of one conversation; commit once.
+
+    Each step is a dict with ``step_index`` and the keys of ``TRANSCRIPT_STEP_FIELDS``
+    except ``ingested_at`` (``ts`` in epoch seconds; JSON columns as Python
+    values). Strings and JSON values go through ``strip_nul``. A row that fails
+    is skipped and the others are still written: returns (inserted, updated,
+    [(step_index, exception type name), ...]). Nothing is ever deleted.
+    """
+    insert_sql = "INSERT INTO provider_transcript_steps (provider, session_id, step_index, {}) VALUES ({})".format(
+        ", ".join(TRANSCRIPT_STEP_FIELDS), ", ".join(["?"] * (len(TRANSCRIPT_STEP_FIELDS) + 3)))
+    update_sql = ("UPDATE provider_transcript_steps SET {} WHERE provider = ? AND session_id = ? AND step_index = ?"
+                  .format(", ".join("{} = ?".format(field) for field in TRANSCRIPT_STEP_FIELDS)))
+    session_param = strip_nul(session_id)
+    inserted = updated = 0
+    failures: List[Tuple[int, str]] = []
+    for step in inserts:
+        try:
+            conn.execute(insert_sql, [provider, session_param, step["step_index"]] + _step_params(
+                conn, step, ingested_at))
+            inserted += 1
+        except Exception as exc:  # one rejected row must not cost the rest of the file
+            failures.append((step.get("step_index"), type(exc).__name__))
+    for step in updates:
+        try:
+            conn.execute(update_sql, _step_params(conn, step, ingested_at) + [
+                provider, session_param, step["step_index"]])
+            updated += 1
+        except Exception as exc:
+            failures.append((step.get("step_index"), type(exc).__name__))
+    if inserted or updated:
+        conn.commit()
+    return inserted, updated, failures
+
+
+def upsert_transcript_session(conn: Any, *, provider: str, session_id: str, values: Dict[str, Any],
+                              now: float) -> bool:
+    """Write the given columns of one ``provider_transcript_sessions`` row; True when the row was created.
+
+    ``values`` holds columns of ``TRANSCRIPT_SESSION_META_FIELDS``, ``meta_sha256``
+    and ``TRANSCRIPT_SESSION_FILE_FIELDS`` (``first_step_ts`` / ``last_step_ts`` in
+    epoch seconds); the other columns are left as they are. UPDATE first, INSERT
+    when no row matched (``ts`` = ``now``; ``steps`` = 0 unless given), so the
+    unique key is not required for it to work. ``updated_at`` = ``now`` either way.
+    Commits.
+    """
+    unknown = set(values) - _SESSION_FIELDS
+    if unknown:
+        raise ValueError("not a provider_transcript_sessions column: {}".format(", ".join(sorted(unknown))))
+    columns = list(values)
+    params: List[Any] = []
+    for column in columns:
+        value = values[column]
+        if column in _SESSION_TS_FIELDS and value is not None:
+            value = ts_value(conn, value)
+        params.append(strip_nul(value) if isinstance(value, str) else value)
+    stamp = ts_value(conn, now)
+    key = [provider, strip_nul(session_id)]
+    # Column names come from _SESSION_FIELDS, never from input.
+    assignments = ", ".join("{} = ?".format(column) for column in columns + ["updated_at"])
+    cursor = conn.execute(
+        "UPDATE provider_transcript_sessions SET {} WHERE provider = ? AND session_id = ?".format(assignments),
+        params + [stamp] + key,
+    )
+    created = not (cursor.rowcount and cursor.rowcount > 0)
+    if created:
+        insert_columns = ["ts", "provider", "session_id"] + columns + ["updated_at"]
+        insert_params = [stamp] + key + params + [stamp]
+        if "steps" not in values:
+            insert_columns.append("steps")
+            insert_params.append(0)
+        conn.execute("INSERT INTO provider_transcript_sessions ({}) VALUES ({})".format(
+            ", ".join(insert_columns), ", ".join(["?"] * len(insert_columns))), insert_params)
+    conn.commit()
+    return created

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from typing import Dict, List, Optional, Tuple
 
+from llm_relay.orch import agy_quota
 from llm_relay.orch.models import AuthMethod, CLIStatus
 
 logger = logging.getLogger(__name__)
@@ -21,15 +22,22 @@ _CLI_REGISTRY: List[Tuple[str, str, str]] = [
     ("antigravity-cli", "agy", ""),
 ]
 
-# Antigravity CLI writes this file after a successful OAuth sign-in. A headless call
-# without it blocks on an interactive login instead of failing, so the file is the
-# only cheap signal we have.
+# Antigravity CLI writes this file only when it stores the OAuth sign-in in a file. A
+# desktop session keeps the sign-in in the OS keyring instead and the file is absent
+# (seen since agy 1.5.17, still so in 1.5.20), so a missing file does not mean signed
+# out -- the probe then asks agy itself (see _probe_antigravity).
 _AGY_OAUTH_TOKEN_PATH = "~/.gemini/antigravity-cli/antigravity-oauth-token"
 
-# Launchers tried before the plain binary name. ``agyGt`` is the local wrapper that sends
-# agy through the Antigravity relay (CLOUD_CODE_URL) and pins its version, so delegated
-# calls are recorded like interactive ones. Without it on PATH the plain binary is used.
-# LLM_RELAY_AGY_DIRECT=1 skips the wrapper (read on every discovery).
+# Timeout for the "/usage" sign-in check. A signed-in agy answers in about 6 seconds.
+# A signed-out agy does not fail: it waits on an interactive OAuth login, so we cut it
+# off instead of waiting.
+_AGY_USAGE_PROBE_TIMEOUT_S = 20
+
+# Launchers tried before the plain binary name. ``agyGt`` is the local wrapper that runs
+# agy directly (no relay since 2026-11-29), pins its version and clears three SSH_*
+# variables (since 2026-12-01), so delegated calls run like interactive ones. Without it
+# on PATH the plain binary is used. LLM_RELAY_AGY_DIRECT=1 skips the wrapper (read on
+# every discovery).
 _PREFERRED_LAUNCHERS: Dict[str, Tuple[str, ...]] = {
     "antigravity-cli": ("agyGt",),
 }
@@ -183,12 +191,26 @@ def _probe_gemini(binary_path: str) -> bool:
 
 
 def _probe_antigravity(binary_path: str) -> bool:
-    """Check Antigravity CLI sign-in by looking for a non-empty OAuth token file.
+    """Check Antigravity CLI sign-in.
 
-    Only the file's type and size are inspected; its contents are never read.
+    A non-empty OAuth token file means signed in (no subprocess). Otherwise -- no file,
+    an empty file, a directory or an OSError -- the sign-in may live in the OS keyring,
+    so agy itself is asked once via its "/usage" query (no agent turn, no model tokens):
+    a parsed bucket list, even an empty one, means signed in. Neither the token file's
+    contents nor the keyring are read. Never raises.
     """
     token_file = os.path.expanduser(_AGY_OAUTH_TOKEN_PATH)
     try:
-        return os.path.isfile(token_file) and os.path.getsize(token_file) > 0
+        if os.path.isfile(token_file) and os.path.getsize(token_file) > 0:
+            return True
     except OSError:
+        pass
+    try:
+        buckets, reason = agy_quota.fetch_usage(binary_path, timeout=_AGY_USAGE_PROBE_TIMEOUT_S)
+    except Exception:
+        logger.debug("agy /usage sign-in check raised", exc_info=True)
         return False
+    if buckets is None:
+        logger.debug("agy /usage sign-in check failed: %s", reason)
+        return False
+    return True

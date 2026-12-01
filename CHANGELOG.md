@@ -5,6 +5,34 @@ All notable changes to llm-relay are documented here.
 ## [Unreleased]
 
 ### Added
+- **Antigravity transcript collector** (2026-11-29): `python -m llm_relay.antigravity.ingest` reads
+  what agy itself writes to disk -- no network access, no agy process, nothing on the request
+  path. Each line of `brain/<conversation>/.system_generated/logs/transcript_full.jsonl` under the
+  agy home (`--root`, `LLM_RELAY_AGY_HOME`, default `~/.gemini/antigravity-cli`) becomes a row of
+  the new `provider_transcript_steps` table: step type, source, status, model, body, thinking
+  summary, error, tool calls, media and the token counts (`input_tokens`, `cache_read`,
+  `output_tokens` = answer + thinking; NULL when the step has none); keys it does not know go to
+  `extra`. `conversation_summaries.db` fills the new `provider_transcript_sessions` table (title,
+  parent conversation, nesting depth, agent, ...), which also holds each transcript's read
+  cursor; SQLite never opens agy's file -- the database and its `-wal` are copied with plain
+  reads into a temporary directory that is removed afterwards (not over 256 MiB), and `--watch`
+  copies them again only when their size or mtime changed. The quota snapshot written by agy's status line
+  script (`LLM_RELAY_AGY_QUOTA_SNAPSHOT`, default `~/.llm-relay/antigravity/quota-snapshot.json`)
+  adds `provider_quota` rows stamped with the snapshot's own time and with `group_name` /
+  `display_name` NULL; a bucket is written when it changed by at least 0.01, or changed at all and
+  the newest row is 5 minutes old. A pass skips transcripts whose size and mtime match the cursor,
+  inserts new steps, updates a step whose line changed (sha256 of the raw line) and never deletes;
+  a last line without a newline waits for a later pass while the file changed in the last
+  2 minutes, after that it is read like any other line. `--watch SECONDS` (at least 5) repeats,
+  `-q` stays silent on idle passes, `--json` prints the counters, `--full`, `--dry-run`,
+  `--session ID`, `--no-quota` and `--no-summaries` narrow a pass. Exit 3 (nothing written) while
+  either table is missing: SQLite stores get them automatically, PostgreSQL needs
+  `docs/migrate-provider-tables.py --pg ... --apply`. The relay does not use the new tables.
+  `store.log_quota` takes an optional `ts` (epoch seconds); existing callers are unchanged.
+  Provider report: the new `transcripts`, `transcript SESSION` (an id or a prefix of 8+
+  characters, `--width`, `--thinking`) and `usage [--days N] [--by model|session]` commands read
+  the collector tables; on a store without them they print one line pointing at
+  `docs/migrate-provider-tables.py` and exit 1.
 - **Antigravity relay records more of each call** (2026-11-27): `provider_requests` gains 15
   nullable columns. Values the relay already parsed: `finish_reason`, `trace_id`, `response_id`,
   `trajectory_id`, `system_chars`, `tools_count`. Timing from receipt of the request:
@@ -120,6 +148,9 @@ All notable changes to llm-relay are documented here.
   turns (default 200, oldest first as before; 0 = no cap) and add `truncated` and
   `total_turns_available`. `?all=1` (MCP: `all_turns=true`) or an explicit range returns the turns
   as before. `db.get_session_history` takes an optional `limit`.
+- **Antigravity delegations default to Gemini 4 Carbon (High)** (2026-12-01): a delegation that
+  names no model now runs on `gemini-4-carbon-high` instead of `gemini-4-neon-xhigh`.
+  `LLM_RELAY_AGY_DEFAULT_MODEL` still overrides the default and an explicit model still wins.
 
 ### Fixed
 - **History turns carrying a NUL character were lost** (2026-10-23, R9-12): PostgreSQL jsonb rejects
@@ -143,6 +174,13 @@ All notable changes to llm-relay are documented here.
   `response_message`, `thinking_blocks` or `response_extra`, the row is written once more without them
   (counted in `capture_errors` as `request_ext`); a refused blob costs only itself and is not retried
   by that process.
+- **A keyring-only agy sign-in was reported as not authenticated** (2026-12-01): the auth probe
+  only looked for the OAuth token file. A desktop session keeps the sign-in in the OS keyring and
+  never writes that file, so every delegation was refused before it started. When the file is
+  missing the probe now runs the `/usage` query once (no agent turn, no model tokens, about 6 s)
+  and treats a parsed bucket list as signed in; a signed-out agy waits on an interactive login
+  instead of failing, so the check is cut off after 20 s. Neither the token file's contents nor
+  the keyring are read.
 
 ## [0.9.7] - 2026-10-22
 

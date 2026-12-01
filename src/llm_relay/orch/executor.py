@@ -43,7 +43,7 @@ _codex_gh_token_cache: Optional[tuple] = None  # (token, expiry_monotonic)
 # can emit its own JSON envelope (with a real error) before we kill it.
 _AGY_PRINT_TIMEOUT_MARGIN_S = 10
 # Model used when a delegation does not name one (override: LLM_RELAY_AGY_DEFAULT_MODEL).
-_AGY_DEFAULT_MODEL = "gemini-4-neon-xhigh"
+_AGY_DEFAULT_MODEL = "gemini-4-carbon-high"
 # Default permission rules passed via --settings. Without explicit rules, a tool
 # call that needs approval is auto-denied in headless mode and the whole answer
 # is lost (rc=0, status SUCCESS, empty response). With explicit deny rules the
@@ -453,7 +453,7 @@ def _build_antigravity_cmd(
       - "full": --dangerously-skip-permissions (every tool call auto-approved)
 
     Without an explicit model the call uses LLM_RELAY_AGY_DEFAULT_MODEL (default
-    "gemini-4-neon-xhigh"), read on every invocation; set it to an empty string to
+    "gemini-4-carbon-high"), read on every invocation; set it to an empty string to
     let agy use its own configured default.
 
     Read-only rules are the default because headless agy without explicit rules

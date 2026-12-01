@@ -162,13 +162,13 @@ class TestBuildAntigravityCmd:
         assert cmd == [
             "/usr/bin/agy", "-p", "ping", "--output-format", "json",
             "--settings", json.dumps(_AGY_READ_ONLY_SETTINGS, separators=(",", ":")),
-            "--model", "gemini-4-neon-xhigh",
+            "--model", "gemini-4-carbon-high",
         ]
 
     def test_default_model_is_pinned(self):
         with patch.dict(os.environ, _env_without_agy_permissions(), clear=True):
             cmd = _build_antigravity_cmd(_agy_cli(), "ping")
-        assert cmd[cmd.index("--model") + 1] == "gemini-4-neon-xhigh"
+        assert cmd[cmd.index("--model") + 1] == "gemini-4-carbon-high"
 
     def test_explicit_model_wins_over_default(self):
         env = dict(_env_without_agy_permissions(), LLM_RELAY_AGY_DEFAULT_MODEL="gemini-4-neon-high")
