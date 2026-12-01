@@ -328,6 +328,11 @@ def _agy_quota_after(
 
     Runs whatever the call's outcome: a call that failed because the quota ran out
     should show that. Skipped when the preflight had no usable reading.
+
+    agy shows one quota pool per /usage call and the pool can differ between two calls
+    (see orch.agy_quota). A bucket whose reset time changed while its window was open
+    is therefore another pool or a new window: it is left out of ``used_pct`` and named
+    in ``after_note``. A window that opened during the call is still counted.
     """
     if quota.get("verdict") not in ("ok", "warn"):
         return
@@ -340,13 +345,26 @@ def _agy_quota_after(
     after = agy_quota.summarize(agy_quota.relevant_buckets(buckets, quota.get("group") or "", model))
     before = quota.get("before") or {}
     quota["after"] = after
+    moved = sorted(
+        bucket_id
+        for bucket_id, info in after.items()
+        if bucket_id in before
+        and before[bucket_id].get("resets_in_min") is not None
+        and before[bucket_id].get("reset_time") != info.get("reset_time")
+    )
     quota["used_pct"] = {
         bucket_id: round(before[bucket_id]["remaining_pct"] - info["remaining_pct"], 1)
         for bucket_id, info in after.items()
         if bucket_id in before
+        and bucket_id not in moved
         and before[bucket_id].get("remaining_pct") is not None
         and info.get("remaining_pct") is not None
     }
+    if moved:
+        quota["after_note"] = (
+            "used_pct left out for {}: the reset time changed between the two readings "
+            "(another quota pool or a new window)".format(", ".join(moved))
+        )
 
 
 def _build_claude_cmd(

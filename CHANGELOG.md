@@ -181,6 +181,13 @@ All notable changes to llm-relay are documented here.
   and treats a parsed bucket list as signed in; a signed-out agy waits on an interactive login
   instead of failing, so the check is cut off after 20 s. Neither the token file's contents nor
   the keyring are read.
+- **agy quota preflight: `used_pct` no longer mixes two quota pools** (2026-12-01): agy keeps
+  separate quota pools for different model classes under the same bucket ids and `/usage` shows
+  one of them per call (a `--model` argument does not select it), so the reading after a call
+  could belong to another pool than the reading before it. A bucket whose reset time changed
+  between the two readings while its window was open is now left out of `used_pct` and named in
+  `after_note`; a window that opened during the call is still counted. The preflight cannot pick
+  the pool either, so its verdict is still based on whichever pool agy showed.
 
 ## [0.9.7] - 2026-10-22
 
