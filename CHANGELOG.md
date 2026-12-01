@@ -148,6 +148,9 @@ All notable changes to llm-relay are documented here.
   turns (default 200, oldest first as before; 0 = no cap) and add `truncated` and
   `total_turns_available`. `?all=1` (MCP: `all_turns=true`) or an explicit range returns the turns
   as before. `db.get_session_history` takes an optional `limit`.
+- **Antigravity delegations default to Gemini 4 Carbon (High)** (2026-12-01): a delegation that
+  names no model now runs on `gemini-4-carbon-high` instead of `gemini-4-neon-xhigh`.
+  `LLM_RELAY_AGY_DEFAULT_MODEL` still overrides the default and an explicit model still wins.
 
 ### Fixed
 - **History turns carrying a NUL character were lost** (2026-10-23, R9-12): PostgreSQL jsonb rejects
@@ -171,6 +174,13 @@ All notable changes to llm-relay are documented here.
   `response_message`, `thinking_blocks` or `response_extra`, the row is written once more without them
   (counted in `capture_errors` as `request_ext`); a refused blob costs only itself and is not retried
   by that process.
+- **A keyring-only agy sign-in was reported as not authenticated** (2026-12-01): the auth probe
+  only looked for the OAuth token file. A desktop session keeps the sign-in in the OS keyring and
+  never writes that file, so every delegation was refused before it started. When the file is
+  missing the probe now runs the `/usage` query once (no agent turn, no model tokens, about 6 s)
+  and treats a parsed bucket list as signed in; a signed-out agy waits on an interactive login
+  instead of failing, so the check is cut off after 20 s. Neither the token file's contents nor
+  the keyring are read.
 
 ## [0.9.7] - 2026-10-22
 
