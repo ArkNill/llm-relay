@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import subprocess
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -112,7 +113,9 @@ def execute_cli(
 
     Builds the command based on cli.cli_id:
       claude:  claude -p "{prompt}" --output-format=json [--model X]
-      codex:   codex exec "{prompt}" --json --full-auto [--model X]
+      codex:   codex exec --json --skip-git-repo-check
+               (-p PROFILE | -s SANDBOX | --dangerously-bypass-approvals-and-sandbox)
+               [-m X] [-C DIR] [-o FILE] "{prompt}"
       gemini:  gemini -p "{prompt}" --output-format=json -y [--model X]
       agy:     agy -p "{prompt}" --output-format json [--print-timeout Ns]
                (--settings {read-only rules} | --dangerously-skip-permissions) [--model X]
@@ -158,113 +161,139 @@ def execute_cli(
             exit_code=-1,
         )
 
-    cmd = builder(
-        cli, prompt, model=model, working_dir=working_dir, max_budget_usd=max_budget_usd, timeout=timeout,
-    )
+    codex_output_file: Optional[str] = None
+    if cli.cli_id == "openai-codex":
+        fd, codex_output_file = tempfile.mkstemp(prefix="llm-relay-codex-", suffix=".txt")
+        os.close(fd)
 
-    # agy quota preflight. quota stays None for every other CLI and when the check is off.
-    quota: Optional[Dict[str, Any]] = None
-    quota_model: Optional[str] = None
-    quota_cwd: Optional[str] = None
-    if cli.cli_id == "antigravity-cli" and quota_check and agy_quota.check_enabled():
-        quota_model = _agy_effective_model(model)
-        # The query only needs a directory to start in; a missing one must not fail it.
-        quota_cwd = working_dir if working_dir and os.path.isdir(working_dir) else None
-        quota, preflight_ms = _agy_quota_preflight(cli, quota_model, quota_cwd, quota_block_pct)
-        if quota.get("verdict") == "blocked":
-            blocked = DelegationResult(
+    try:
+        builder_kwargs: Dict[str, Any] = {
+            "model": model,
+            "working_dir": working_dir,
+            "max_budget_usd": max_budget_usd,
+            "timeout": timeout,
+        }
+        if codex_output_file is not None:
+            builder_kwargs["output_file"] = codex_output_file
+        cmd = builder(cli, prompt, **builder_kwargs)
+
+        # agy quota preflight. quota stays None for every other CLI and when the check is off.
+        quota: Optional[Dict[str, Any]] = None
+        quota_model: Optional[str] = None
+        quota_cwd: Optional[str] = None
+        if cli.cli_id == "antigravity-cli" and quota_check and agy_quota.check_enabled():
+            quota_model = _agy_effective_model(model)
+            # The query only needs a directory to start in; a missing one must not fail it.
+            quota_cwd = working_dir if working_dir and os.path.isdir(working_dir) else None
+            quota, preflight_ms = _agy_quota_preflight(cli, quota_model, quota_cwd, quota_block_pct)
+            if quota.get("verdict") == "blocked":
+                blocked = DelegationResult(
+                    cli_id=cli.cli_id,
+                    auth_method=cli.preferred_auth,
+                    success=False,
+                    output="",
+                    error=agy_quota.block_message(quota),
+                    duration_ms=preflight_ms,
+                    exit_code=-1,
+                )
+                # Attached, not passed to the constructor: a long-lived MCP process may still
+                # hold an older DelegationResult without the quota field.
+                blocked.quota = quota
+                return blocked
+
+        logger.info("Executing %s: %s", cli.cli_id, " ".join(cmd[:4]) + " ...")
+
+        # Inject Codex bot-account GitHub App token when invoking Codex. None
+        # = inherit current env (the default subprocess behavior); falling back
+        # to operator's gh credentials. See _get_codex_gh_token above for the
+        # opt-in / disable contract.
+        env = None
+        if cli.cli_id == "openai-codex":
+            gh_token = _get_codex_gh_token()
+            if gh_token:
+                env = {**os.environ, "GH_TOKEN": gh_token}
+
+        start = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                cwd=working_dir,
+                stdin=subprocess.DEVNULL,
+                env=env,
+            )
+            duration_ms = (time.monotonic() - start) * 1000
+
+            stdout = proc.stdout or ""
+            stderr = proc.stderr or ""
+            success = proc.returncode == 0
+
+            # Parse output based on CLI type
+            failure_reason: Optional[str] = None
+            codex_usage: Optional[Dict[str, int]] = None
+            if cli.cli_id == "antigravity-cli":
+                output, failure_reason = _parse_antigravity_output(stdout)
+            elif cli.cli_id == "openai-codex":
+                output, failure_reason, codex_usage = _parse_codex_output(
+                    stdout, stderr, proc.returncode, output_file=codex_output_file,
+                )
+            else:
+                output = _extract_output(cli.cli_id, stdout, stderr)
+            error = stderr.strip() if not success and stderr.strip() else None
+            if failure_reason is not None:
+                # The structured output/envelope overrides the return code (rc=0 can still mean no answer).
+                success = False
+                error = failure_reason
+
+            result = DelegationResult(
+                cli_id=cli.cli_id,
+                auth_method=cli.preferred_auth,
+                success=success,
+                output=output,
+                error=error,
+                duration_ms=duration_ms,
+                exit_code=proc.returncode,
+            )
+            if codex_usage is not None:
+                # Attached after construction (same pattern as quota) for backward compatibility.
+                result.usage = codex_usage
+            logger.info(
+                "Completed %s: success=%s, duration=%.0fms, output=%d chars",
+                cli.cli_id, success, duration_ms, len(output),
+            )
+
+        except subprocess.TimeoutExpired:
+            duration_ms = (time.monotonic() - start) * 1000
+            logger.warning("Timeout after %.0fms for %s", duration_ms, cli.cli_id)
+            result = DelegationResult(
                 cli_id=cli.cli_id,
                 auth_method=cli.preferred_auth,
                 success=False,
                 output="",
-                error=agy_quota.block_message(quota),
-                duration_ms=preflight_ms,
+                error="Execution timed out after {}s".format(timeout),
+                duration_ms=duration_ms,
                 exit_code=-1,
             )
-            # Attached, not passed to the constructor: a long-lived MCP process may still
-            # hold an older DelegationResult without the quota field.
-            blocked.quota = quota
-            return blocked
-
-    logger.info("Executing %s: %s", cli.cli_id, " ".join(cmd[:4]) + " ...")
-
-    # Inject Codex bot-account GitHub App token when invoking Codex. None
-    # = inherit current env (the default subprocess behavior); falling back
-    # to operator's gh credentials. See _get_codex_gh_token above for the
-    # opt-in / disable contract.
-    env = None
-    if cli.cli_id == "openai-codex":
-        gh_token = _get_codex_gh_token()
-        if gh_token:
-            env = {**os.environ, "GH_TOKEN": gh_token}
-
-    start = time.monotonic()
-    try:
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            cwd=working_dir,
-            stdin=subprocess.DEVNULL,
-            env=env,
-        )
-        duration_ms = (time.monotonic() - start) * 1000
-
-        stdout = proc.stdout or ""
-        stderr = proc.stderr or ""
-        success = proc.returncode == 0
-
-        # Parse output based on CLI type
-        failure_reason: Optional[str] = None
-        if cli.cli_id == "antigravity-cli":
-            output, failure_reason = _parse_antigravity_output(stdout)
-        else:
-            output = _extract_output(cli.cli_id, stdout, stderr)
-        error = stderr.strip() if not success and stderr.strip() else None
-        if failure_reason is not None:
-            # The envelope overrides the return code (rc=0 can still mean no answer).
-            success = False
-            error = failure_reason
-
-        result = DelegationResult(
-            cli_id=cli.cli_id,
-            auth_method=cli.preferred_auth,
-            success=success,
-            output=output,
-            error=error,
-            duration_ms=duration_ms,
-            exit_code=proc.returncode,
-        )
-        logger.info(
-            "Completed %s: success=%s, duration=%.0fms, output=%d chars",
-            cli.cli_id, success, duration_ms, len(output),
-        )
-
-    except subprocess.TimeoutExpired:
-        duration_ms = (time.monotonic() - start) * 1000
-        logger.warning("Timeout after %.0fms for %s", duration_ms, cli.cli_id)
-        result = DelegationResult(
-            cli_id=cli.cli_id,
-            auth_method=cli.preferred_auth,
-            success=False,
-            output="",
-            error="Execution timed out after {}s".format(timeout),
-            duration_ms=duration_ms,
-            exit_code=-1,
-        )
-    except OSError as e:
-        duration_ms = (time.monotonic() - start) * 1000
-        logger.error("OS error executing %s: %s", cli.cli_id, e)
-        result = DelegationResult(
-            cli_id=cli.cli_id,
-            auth_method=cli.preferred_auth,
-            success=False,
-            output="",
-            error=str(e),
-            duration_ms=duration_ms,
-            exit_code=-1,
-        )
+        except OSError as e:
+            duration_ms = (time.monotonic() - start) * 1000
+            logger.error("OS error executing %s: %s", cli.cli_id, e)
+            result = DelegationResult(
+                cli_id=cli.cli_id,
+                auth_method=cli.preferred_auth,
+                success=False,
+                output="",
+                error=str(e),
+                duration_ms=duration_ms,
+                exit_code=-1,
+            )
+    finally:
+        if codex_output_file:
+            try:
+                os.unlink(codex_output_file)
+            except OSError:
+                pass
 
     if quota is not None:
         # Outside the try: the follow-up query must not be mistaken for a failure of the call itself.
@@ -393,30 +422,35 @@ def _build_codex_cmd(
     working_dir: Optional[str] = None,
     max_budget_usd: Optional[float] = None,
     timeout: Optional[int] = None,
+    output_file: Optional[str] = None,
 ) -> List[str]:
     """Build Codex CLI headless command.
 
-    Sandbox mode is controlled by LLM_RELAY_CODEX_SANDBOX env var, read on
-    every invocation so operators can change the setting without restarting
-    the orchestrator process (e.g. when cli_delegate runs inside a long-lived
-    MCP subprocess and the env is updated mid-session):
-      - "workspace-write" (default): sandboxed, no shell access beyond workspace
-      - "danger-full-access": full filesystem access, shell commands work
-      - "none": --dangerously-bypass-approvals-and-sandbox (no sandbox at all)
-
-    Users who need Codex to run gh, git, or read files outside the workspace
-    should set LLM_RELAY_CODEX_SANDBOX=none.
+    Permission/sandbox selection is read from env on every invocation so operators
+    can update settings without restarting a long-lived orchestrator process:
+      - If LLM_RELAY_CODEX_PROFILE is non-empty: pass ``-p <profile>`` and omit
+        ``-s`` (passing ``-s`` overrides permission profiles in Codex).
+      - Otherwise honor LLM_RELAY_CODEX_SANDBOX:
+        - "none": ``--dangerously-bypass-approvals-and-sandbox``
+        - any other non-empty value: ``-s <value>`` (default: "read-only")
     """
-    sandbox = os.environ.get("LLM_RELAY_CODEX_SANDBOX", "workspace-write")
-    cmd = [cli.binary_path, "exec", prompt, "--json", "--skip-git-repo-check"]
-    if sandbox == "none":
-        cmd.append("--dangerously-bypass-approvals-and-sandbox")
+    cmd = [cli.binary_path, "exec", "--json", "--skip-git-repo-check"]
+    profile = os.environ.get("LLM_RELAY_CODEX_PROFILE", "").strip()
+    if profile:
+        cmd.extend(["-p", profile])
     else:
-        cmd.extend(["--full-auto", "--sandbox", sandbox])
+        sandbox = os.environ.get("LLM_RELAY_CODEX_SANDBOX", "").strip() or "read-only"
+        if sandbox == "none":
+            cmd.append("--dangerously-bypass-approvals-and-sandbox")
+        else:
+            cmd.extend(["-s", sandbox])
     if model:
-        cmd.extend(["--model", model])
+        cmd.extend(["-m", model])
     if working_dir:
         cmd.extend(["-C", working_dir])
+    if output_file:
+        cmd.extend(["-o", output_file])
+    cmd.append(prompt)
     return cmd
 
 
@@ -498,7 +532,8 @@ def _build_antigravity_cmd(
 def _extract_output(cli_id: str, stdout: str, stderr: str) -> str:
     """Extract meaningful output from CLI response."""
     if cli_id == "openai-codex":
-        return _parse_codex_jsonl(stdout)
+        output, _, _ = _parse_codex_jsonl(stdout)
+        return output
     # For claude and gemini, try to parse JSON and extract the result text
     return _parse_json_output(stdout)
 
@@ -565,31 +600,209 @@ def _parse_antigravity_output(stdout: str) -> Tuple[str, Optional[str]]:
     return response, None
 
 
-def _parse_codex_jsonl(stdout: str) -> str:
-    """Parse Codex JSONL event stream and extract the final message."""
-    if not stdout.strip():
+_CODEX_USAGE_REQUIRED_KEYS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "output_tokens",
+)
+_CODEX_USAGE_OPTIONAL_KEYS = (
+    "cache_write_input_tokens",
+    "reasoning_output_tokens",
+)
+
+_CODEX_AUTH_MARKERS = (
+    "not logged in",
+    "login required",
+    "unauthenticated",
+    "unauthorized",
+    "authentication failed",
+    "authentication error",
+    "invalid api key",
+    "invalid_api_key",
+    "incorrect api key",
+    "token expired",
+    "failed to refresh token",
+    "invalid_grant",
+    "http 401",
+    "status 401",
+)
+
+_CODEX_RATE_LIMIT_MARKERS = (
+    "usage limit",
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "too many requests",
+    "quota exceeded",
+    "insufficient_quota",
+    "http 429",
+    "status 429",
+)
+
+
+def _extract_codex_event_error(event: Dict[str, Any]) -> Optional[str]:
+    """Extract an error message from a Codex ``turn.failed`` or top-level ``error`` event."""
+    err = event.get("error")
+    if isinstance(err, dict):
+        msg = err.get("message")
+        if isinstance(msg, str) and msg.strip():
+            return msg.strip()
+    elif isinstance(err, str) and err.strip():
+        return err.strip()
+    msg = event.get("message")
+    if isinstance(msg, str) and msg.strip():
+        return msg.strip()
+    return None
+
+
+def _parse_codex_usage(raw: Dict[str, Any]) -> Optional[Dict[str, int]]:
+    """Parse token usage counters from a Codex ``turn.completed`` event."""
+    has_any = False
+    parsed: Dict[str, int] = {}
+    for key in _CODEX_USAGE_REQUIRED_KEYS:
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            parsed[key] = val
+            has_any = True
+        else:
+            parsed[key] = 0
+    for key in _CODEX_USAGE_OPTIONAL_KEYS:
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            parsed[key] = val
+            has_any = True
+    return parsed if has_any else None
+
+
+def _classify_codex_failure(text: str) -> Optional[str]:
+    """Classify a Codex failure string into ``auth``, ``rate_limit``, or ``None``."""
+    if not text:
+        return None
+    lower = text.lower()
+    if any(marker in lower for marker in _CODEX_AUTH_MARKERS):
+        return "auth"
+    if any(marker in lower for marker in _CODEX_RATE_LIMIT_MARKERS):
+        return "rate_limit"
+    return None
+
+
+def _format_codex_error(returncode: int, stderr: str, event_error: Optional[str]) -> str:
+    """Build a classified failure reason for a failed Codex execution."""
+    stderr_clean = stderr.strip()
+    if event_error:
+        category = _classify_codex_failure(event_error)
+        if category:
+            return "{}: {}".format(category, event_error)
+    if stderr_clean:
+        category = _classify_codex_failure(stderr_clean)
+        if category:
+            return "{}: {}".format(category, stderr_clean)
+    if event_error:
+        return event_error
+    if returncode != 0:
+        if stderr_clean:
+            return stderr_clean
+        return "codex exited with code {}".format(returncode)
+    return "empty output"
+
+
+def _read_codex_output_file(output_file: Optional[str]) -> str:
+    """Read the last message written via ``codex exec -o``; empty string on absence/error."""
+    if not output_file:
         return ""
+    try:
+        with open(output_file, encoding="utf-8", errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+
+def _parse_codex_jsonl(stdout: str) -> Tuple[str, Optional[str], Optional[Dict[str, int]]]:
+    """Parse Codex ``exec --json`` JSONL events into ``(last_message, event_error, usage)``.
+
+    Extracts ``item.text`` from the last ``item.completed`` event where
+    ``item.type == "agent_message"``, detects top-level ``turn.failed`` and ``error``
+    events, and aggregates token counts from ``turn.completed.usage``. Never returns
+    raw stdout JSONL as the answer.
+    """
+    if not stdout.strip():
+        return "", None, None
+
     last_message = ""
-    for line in stdout.strip().splitlines():
-        line = line.strip()
+    has_turn_failed = False
+    has_top_error = False
+    turn_failed_msg: Optional[str] = None
+    top_error_msg: Optional[str] = None
+    usage: Optional[Dict[str, int]] = None
+
+    for raw_line in stdout.splitlines():
+        line = raw_line.strip()
         if not line:
             continue
         try:
             event = json.loads(line)
-            if isinstance(event, dict):
-                # Codex events have "type" field; look for message/response events
-                event_type = event.get("type", "")
-                if event_type in ("message", "response", "assistant"):
-                    content = event.get("content", event.get("text", event.get("message", "")))
-                    if content:
-                        last_message = str(content)
-                elif "content" in event or "text" in event or "message" in event:
-                    content = event.get("content", event.get("text", event.get("message", "")))
-                    if content:
-                        last_message = str(content)
         except (json.JSONDecodeError, ValueError):
             continue
-    return last_message or stdout.strip()
+        if not isinstance(event, dict):
+            continue
+
+        event_type = event.get("type")
+        if event_type == "item.completed":
+            item = event.get("item")
+            if isinstance(item, dict) and item.get("type") == "agent_message":
+                text = item.get("text")
+                if isinstance(text, str) and text.strip():
+                    last_message = text
+        elif event_type == "turn.completed":
+            raw_usage = event.get("usage")
+            if isinstance(raw_usage, dict):
+                parsed = _parse_codex_usage(raw_usage)
+                if parsed is not None:
+                    if usage is None:
+                        usage = parsed
+                    else:
+                        for key, val in parsed.items():
+                            usage[key] = usage.get(key, 0) + val
+        elif event_type == "turn.failed":
+            has_turn_failed = True
+            msg = _extract_codex_event_error(event)
+            if msg:
+                turn_failed_msg = msg
+        elif event_type == "error":
+            has_top_error = True
+            msg = _extract_codex_event_error(event)
+            if msg:
+                top_error_msg = msg
+
+    event_error: Optional[str] = None
+    if has_turn_failed or has_top_error:
+        event_error = turn_failed_msg or top_error_msg or ("turn failed" if has_turn_failed else "codex error")
+
+    return last_message, event_error, usage
+
+
+def _parse_codex_output(
+    stdout: str,
+    stderr: str,
+    returncode: int,
+    *,
+    output_file: Optional[str] = None,
+) -> Tuple[str, Optional[str], Optional[Dict[str, int]]]:
+    """Assemble Codex execution output into ``(output, failure_reason, usage)``.
+
+    Prefers non-empty ``-o`` file content over the last ``agent_message`` from JSONL.
+    Success requires ``returncode == 0``, a non-empty answer, and no ``turn.failed``
+    or top-level ``error`` event.
+    """
+    file_text = _read_codex_output_file(output_file)
+    jsonl_text, event_error, usage = _parse_codex_jsonl(stdout)
+    output = file_text if file_text.strip() else jsonl_text
+
+    if returncode == 0 and event_error is None and output.strip():
+        return output, None, usage
+
+    failure_reason = _format_codex_error(returncode, stderr, event_error)
+    return output if output.strip() else "", failure_reason, usage
 
 
 def prompt_hash(prompt: str) -> str:

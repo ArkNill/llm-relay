@@ -215,6 +215,9 @@ def orch_delegate(
     prompt: str,
     strategy: str = "auto",
     preferred_cli: str = "",
+    model: str = "",
+    working_dir: str = "",
+    timeout: int = 120,
 ) -> str:
     """Smart delegation -- automatically picks the best available CLI based on strategy.
 
@@ -229,6 +232,9 @@ def orch_delegate(
         prompt: The task to delegate
         strategy: Routing strategy (default "auto")
         preferred_cli: Optional preferred CLI hint ("claude", "codex", "gemini", "agy")
+        model: Optional model override (e.g. "sonnet", "gpt-5.4", "gemini-2.5-pro")
+        working_dir: Optional working directory for the CLI
+        timeout: Execution timeout in seconds (default 120)
     """
     from llm_relay.orch.models import DelegationRequest, DelegationStrategy
     from llm_relay.orch.router import route
@@ -245,11 +251,15 @@ def orch_delegate(
 
     # Map short name to cli_id
     pref = _CLI_ALIASES.get(preferred_cli, preferred_cli) if preferred_cli else None
+    effective_timeout = timeout if isinstance(timeout, int) and not isinstance(timeout, bool) and timeout > 0 else 120
 
     request = DelegationRequest(
         prompt=prompt,
         preferred_cli=pref,
         strategy=strat,
+        model=model or None,
+        working_dir=working_dir or None,
+        timeout=effective_timeout,
     )
 
     result = route(request)

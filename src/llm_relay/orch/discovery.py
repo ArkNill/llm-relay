@@ -172,15 +172,24 @@ def _probe_claude(binary_path: str) -> bool:
 
 
 def _probe_codex(binary_path: str) -> bool:
-    """Check Codex auth by looking for auth.json."""
-    auth_file = os.path.expanduser("~/.codex/auth.json")
-    if not os.path.isfile(auth_file):
+    """Check Codex auth via ``codex login status`` (respects CODEX_HOME and OS keyring).
+
+    Never reads auth.json directly. Exit code 0 means authenticated; non-zero exit,
+    timeout, or OS error returns False.
+    """
+    if not binary_path:
         return False
     try:
-        with open(auth_file) as f:
-            content = f.read().strip()
-            return len(content) > 10  # Non-empty auth file
-    except OSError:
+        result = subprocess.run(
+            [binary_path, "login", "status"],
+            capture_output=True,
+            text=True,
+            timeout=_PROBE_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+        )
+        return result.returncode == 0
+    except (subprocess.TimeoutExpired, OSError, ValueError):
+        logger.debug("Codex login status probe failed", exc_info=True)
         return False
 
 

@@ -1,12 +1,14 @@
 """Tests for orch/discovery.py — CLI detection and auth probing."""
 
 import os
+import subprocess
 from unittest.mock import MagicMock, patch
 
 import pytest
 
 from llm_relay.orch.discovery import (
     _CLI_REGISTRY,
+    _PROBE_TIMEOUT,
     _discover_one,
     _probe_antigravity,
     _probe_claude,
@@ -110,25 +112,41 @@ class TestProbes:
             mock_isdir.return_value = True
             assert _probe_claude("/usr/bin/claude") is True
 
-    def test_probe_codex_no_file(self):
-        with patch("llm_relay.orch.discovery.os.path.isfile", return_value=False):
+    def test_probe_codex_login_status_rc0_authenticated(self):
+        mock_proc = MagicMock(returncode=0, stdout="Logged in\n", stderr="")
+        with patch("llm_relay.orch.discovery.subprocess.run", return_value=mock_proc) as mock_run:
+            with patch("builtins.open", side_effect=AssertionError("must not read auth.json")):
+                assert _probe_codex("/usr/bin/codex") is True
+        mock_run.assert_called_once_with(
+            ["/usr/bin/codex", "login", "status"],
+            capture_output=True,
+            text=True,
+            timeout=_PROBE_TIMEOUT,
+            stdin=subprocess.DEVNULL,
+        )
+
+    def test_probe_codex_login_status_rc1_unauthenticated(self):
+        mock_proc = MagicMock(returncode=1, stdout="", stderr="Not logged in\n")
+        with patch("llm_relay.orch.discovery.subprocess.run", return_value=mock_proc) as mock_run:
+            with patch("builtins.open", side_effect=AssertionError("must not read auth.json")):
+                assert _probe_codex("/usr/bin/codex") is False
+        mock_run.assert_called_once()
+
+    def test_probe_codex_login_status_timeout(self):
+        with patch(
+            "llm_relay.orch.discovery.subprocess.run",
+            side_effect=subprocess.TimeoutExpired(cmd=["codex", "login", "status"], timeout=10),
+        ):
             assert _probe_codex("/usr/bin/codex") is False
 
-    def test_probe_codex_with_auth(self, tmp_path):
-        auth_file = tmp_path / "auth.json"
-        auth_file.write_text('{"access_token": "test_token_long_enough"}')
-        with patch("llm_relay.orch.discovery.os.path.expanduser", return_value=str(auth_file)):
-            with patch("llm_relay.orch.discovery.os.path.isfile", return_value=True):
-                mock_file = MagicMock(
-                    __enter__=MagicMock(return_value=MagicMock(
-                        read=MagicMock(
-                            return_value='{"access_token":"long_token_here"}',
-                        ),
-                    )),
-                    __exit__=MagicMock(return_value=False),
-                )
-                with patch("builtins.open", MagicMock(return_value=mock_file)):
-                    assert _probe_codex("/usr/bin/codex") is True
+    def test_probe_codex_login_status_os_error(self):
+        with patch("llm_relay.orch.discovery.subprocess.run", side_effect=OSError("missing binary")):
+            assert _probe_codex("/usr/bin/codex") is False
+
+    def test_probe_codex_empty_binary_path(self):
+        with patch("llm_relay.orch.discovery.subprocess.run") as mock_run:
+            assert _probe_codex("") is False
+        mock_run.assert_not_called()
 
     def test_probe_gemini_no_file(self):
         with patch("llm_relay.orch.discovery.os.path.isfile", return_value=False):

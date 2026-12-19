@@ -130,6 +130,51 @@ class TestOrchDelegate:
         result = json.loads(orch_delegate("test task", strategy="strongest"))
         assert result["success"] is True
         assert result["strategy"] == "strongest"
+        assert mock_exec.call_args.kwargs["model"] is None
+        assert mock_exec.call_args.kwargs["working_dir"] is None
+        assert mock_exec.call_args.kwargs["timeout"] == 120
+
+    @patch("llm_relay.orch.router.get_available")
+    @patch("llm_relay.orch.router.execute_cli")
+    @patch("llm_relay.orch.router.get_orch_conn")
+    def test_smart_delegate_forwards_working_dir_timeout_model(self, mock_conn, mock_exec, mock_avail):
+        mock_avail.return_value = _make_statuses()
+        mock_exec.return_value = DelegationResult(
+            cli_id="openai-codex", auth_method=AuthMethod.CLI_OAUTH,
+            success=True, output="OK1", duration_ms=120.0, exit_code=0,
+        )
+        mock_conn.return_value = MagicMock()
+
+        from llm_relay.mcp.server import orch_delegate
+        result = json.loads(orch_delegate(
+            "review changes",
+            strategy="auto",
+            preferred_cli="codex",
+            model="gpt-5.4",
+            working_dir="/tmp/repo",
+            timeout=300,
+        ))
+        assert result["success"] is True
+        assert result["cli_id"] == "openai-codex"
+        assert mock_exec.call_args.args[0].cli_id == "openai-codex"
+        assert mock_exec.call_args.kwargs["model"] == "gpt-5.4"
+        assert mock_exec.call_args.kwargs["working_dir"] == "/tmp/repo"
+        assert mock_exec.call_args.kwargs["timeout"] == 300
+
+    @patch("llm_relay.orch.router.get_available")
+    @patch("llm_relay.orch.router.execute_cli")
+    @patch("llm_relay.orch.router.get_orch_conn")
+    def test_smart_delegate_nonpositive_timeout_falls_back_to_default(self, mock_conn, mock_exec, mock_avail):
+        mock_avail.return_value = _make_statuses()
+        mock_exec.return_value = DelegationResult(
+            cli_id="claude-code", auth_method=AuthMethod.CLI_OAUTH,
+            success=True, output="ok", duration_ms=10.0, exit_code=0,
+        )
+        mock_conn.return_value = MagicMock()
+
+        from llm_relay.mcp.server import orch_delegate
+        orch_delegate("test task", timeout=0)
+        assert mock_exec.call_args.kwargs["timeout"] == 120
 
     @patch("llm_relay.orch.router.get_available", return_value=[])
     def test_no_available_cli(self, mock_avail):
