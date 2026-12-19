@@ -175,51 +175,64 @@ def _compute_zone_bundle(current_ctx: int, peak_ctx: int, ceiling: Optional[int]
 
 # ── Codex zone classification ──
 
-# Official OpenAI public limit for GPT-5.5 Thinking Pro / GPT-5 Codex-class
-# models: 400k context with 128k max output, leaving 272k input context.
-_OPENAI_CODEX_OFFICIAL_CONTEXT_WINDOW = 400_000
-_OPENAI_CODEX_OFFICIAL_MAX_OUTPUT = 128_000
-_OPENAI_CODEX_OFFICIAL_INPUT_WINDOW = (
-    _OPENAI_CODEX_OFFICIAL_CONTEXT_WINDOW - _OPENAI_CODEX_OFFICIAL_MAX_OUTPUT
-)
+# Default Codex context window when a session transcript does not report
+# info.model_context_window (Codex baseline window: 272K tokens).
+_OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW = 272_000
 
 _CODEX_ZONE_ORDER = {"green": 0, "yellow": 1, "orange": 2, "red": 3, "hard": 4}
 
 
-def _codex_display_ceiling() -> int:
+def _codex_env_int(name: str, default: int) -> int:
+    """Read an optional integer env override, ignoring unset/blank values."""
+    raw = os.getenv(name)
+    if raw is not None and raw.strip():
+        return int(raw)
+    return default
+
+
+def _resolve_codex_ceiling(env_var: str, model_window: Optional[int] = None) -> int:
+    """Resolve effective Codex ceiling: env override -> positive model_window -> 272K."""
+    raw = os.getenv(env_var)
+    if raw is not None and raw.strip():
+        return int(raw)
+    if isinstance(model_window, int) and not isinstance(model_window, bool) and model_window > 0:
+        return model_window
+    return _OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW
+
+
+def _codex_display_ceiling(model_window: Optional[int] = None) -> int:
     """Operator-facing ceiling for Codex session cards.
 
-    Defaults to the official model context window (400K) so the progress bar
-    reflects real model capacity, not an arbitrary Zone-A threshold.
+    Precedence: CODEX_TOKEN_DISPLAY_CEILING env -> positive model_window -> 272K default.
     """
-    return int(os.getenv(
-        "CODEX_TOKEN_DISPLAY_CEILING",
-        str(_OPENAI_CODEX_OFFICIAL_CONTEXT_WINDOW),
-    ))
+    return _resolve_codex_ceiling("CODEX_TOKEN_DISPLAY_CEILING", model_window)
 
 
-def _codex_zone_ceiling() -> int:
+def _codex_zone_ceiling(model_window: Optional[int] = None) -> int:
     """Runtime ceiling for ratio-based Codex zone-B classification.
 
-    Uses the official model context window (400K) so zone-B percentages
-    align with zone-A absolute thresholds and the display progress bar.
+    Precedence: CODEX_TOKEN_ZONE_CEILING env -> positive model_window -> 272K default.
     """
-    return int(os.getenv(
-        "CODEX_TOKEN_ZONE_CEILING",
-        str(_OPENAI_CODEX_OFFICIAL_CONTEXT_WINDOW),
-    ))
+    return _resolve_codex_ceiling("CODEX_TOKEN_ZONE_CEILING", model_window)
 
 
-def _codex_classify_absolute(tokens: int) -> tuple:
+def _codex_classify_absolute(tokens: int, ceiling: Optional[int] = None) -> tuple:
     """Classify Codex live context against absolute operator thresholds.
 
-    Defaults calibrated to the official 400K context window:
-      Yellow 200K (50%) / Orange 280K (70%) / Red 360K (90%) / Hard 400K (100%).
+    Explicit CODEX_TOKEN_A_* env vars override individual thresholds.
+    Otherwise defaults scale proportionally to ``ceiling`` (or 272K fallback):
+      Yellow 50% / Orange 70% / Red 90% / Hard 100%
+      (for 272K: 136K / 190.4K / 244.8K / 272K).
     """
-    yellow = int(os.getenv("CODEX_TOKEN_A_YELLOW", "200000"))
-    orange = int(os.getenv("CODEX_TOKEN_A_ORANGE", "280000"))
-    red = int(os.getenv("CODEX_TOKEN_A_RED", "360000"))
-    hard = int(os.getenv("CODEX_TOKEN_A_HARD", "400000"))
+    base = (
+        ceiling
+        if isinstance(ceiling, int) and not isinstance(ceiling, bool) and ceiling > 0
+        else _OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW
+    )
+    yellow = _codex_env_int("CODEX_TOKEN_A_YELLOW", base * 50 // 100)
+    orange = _codex_env_int("CODEX_TOKEN_A_ORANGE", base * 70 // 100)
+    red = _codex_env_int("CODEX_TOKEN_A_RED", base * 90 // 100)
+    hard = _codex_env_int("CODEX_TOKEN_A_HARD", base)
 
     if tokens >= hard:
         return "hard", t("zone.blocked"), None, t("zone.abs.hard", n=hard // 1000)
@@ -241,9 +254,9 @@ def _codex_classify_ratio(tokens: int, ceiling: int) -> tuple:
     if ceiling <= 0:
         return "green", t("zone.safe"), 0, None
 
-    yellow_t = int(ceiling * 0.50)
-    orange_t = int(ceiling * 0.70)
-    red_t = int(ceiling * 0.90)
+    yellow_t = ceiling * 50 // 100
+    orange_t = ceiling * 70 // 100
+    red_t = ceiling * 90 // 100
     ratio = tokens / ceiling if ceiling else 0.0
     pct = int(ratio * 100)
 
@@ -259,12 +272,17 @@ def _codex_classify_ratio(tokens: int, ceiling: int) -> tuple:
     return "green", t("zone.safe"), yellow_t, None
 
 
-def _codex_compute_zone_bundle(current_ctx: int, peak_ctx: int) -> dict:
+def _codex_compute_zone_bundle(
+    current_ctx: int,
+    peak_ctx: int,
+    model_window: Optional[int] = None,
+) -> dict:
     """Compute Codex-only live-context zones without affecting Claude/Gemini paths."""
-    zone_ceiling = _codex_zone_ceiling()
-    zone_a = _codex_classify_absolute(current_ctx)
+    zone_ceiling = _codex_zone_ceiling(model_window)
+    abs_ceiling = zone_ceiling if zone_ceiling > 0 else model_window
+    zone_a = _codex_classify_absolute(current_ctx, ceiling=abs_ceiling)
     zone_b = _codex_classify_ratio(current_ctx, zone_ceiling)
-    zone_a_peak = _codex_classify_absolute(peak_ctx)
+    zone_a_peak = _codex_classify_absolute(peak_ctx, ceiling=abs_ceiling)
     zone_b_peak = _codex_classify_ratio(peak_ctx, zone_ceiling)
     zone = zone_a[0] if _CODEX_ZONE_ORDER[zone_a[0]] >= _CODEX_ZONE_ORDER[zone_b[0]] else zone_b[0]
 
@@ -331,24 +349,34 @@ def _context_tokens_from_openai_usage(usage: dict) -> int:
 
 def _extract_codex_token_metrics(payload: dict, recent_contexts: list) -> dict:
     """Extract display metrics from a Codex event_msg token_count payload."""
-    info = payload.get("info", {})
-    if not isinstance(info, dict):
+    if not isinstance(payload, dict):
         return {}
 
-    last_usage = info.get("last_token_usage", {})
-    total_usage = info.get("total_token_usage", {})
-    if not isinstance(last_usage, dict):
-        last_usage = {}
-    if not isinstance(total_usage, dict):
-        total_usage = {}
+    metrics: dict = {}
+    info = payload.get("info")
+    if isinstance(info, dict):
+        last_usage = info.get("last_token_usage", {})
+        total_usage = info.get("total_token_usage", {})
+        if not isinstance(last_usage, dict):
+            last_usage = {}
+        if not isinstance(total_usage, dict):
+            total_usage = {}
 
-    current_ctx = _context_tokens_from_openai_usage(last_usage)
-    if current_ctx:
-        recent_contexts.append(current_ctx)
+        current_ctx = _context_tokens_from_openai_usage(last_usage)
+        if current_ctx:
+            recent_contexts.append(current_ctx)
+            metrics["current_ctx"] = current_ctx
 
-    metrics = {
-        "current_ctx": current_ctx,
-        "cumul_unique": _usage_total(total_usage),
-        "model_window": _to_int(info.get("model_context_window")),
-    }
-    return {k: v for k, v in metrics.items() if v}
+        cumul_unique = _usage_total(total_usage)
+        if cumul_unique:
+            metrics["cumul_unique"] = cumul_unique
+
+        model_window = _to_int(info.get("model_context_window"))
+        if model_window:
+            metrics["model_window"] = model_window
+
+    rate_limits = payload.get("rate_limits")
+    if isinstance(rate_limits, dict) and rate_limits:
+        metrics["rate_limits"] = rate_limits
+
+    return metrics

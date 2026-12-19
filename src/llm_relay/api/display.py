@@ -39,12 +39,12 @@ from llm_relay.api._compat import (
 
 # Re-exports from _zones.py for backward compatibility (tests import these from display)
 from llm_relay.api._zones import (  # noqa: F401
-    _OPENAI_CODEX_OFFICIAL_CONTEXT_WINDOW,
-    _OPENAI_CODEX_OFFICIAL_MAX_OUTPUT,
+    _OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW,
     _codex_classify_absolute,
     _codex_classify_ratio,
     _codex_compute_zone_bundle,
     _codex_display_ceiling,
+    _codex_zone_ceiling,
     _context_tokens_from_openai_usage,
     _extract_codex_token_metrics,
     _to_int,
@@ -105,12 +105,37 @@ def _tail_lines(path: Path, max_bytes: int = 256 * 1024) -> list[str]:
         return []
 
 
+def _codex_home_dir() -> Path:
+    """Resolve Codex home directory via env overrides or default ~/.codex."""
+    for env_var in ("LLM_RELAY_CODEX_HOME", "CCPULSE_CODEX_HOME", "CODEX_HOME"):
+        override = os.environ.get(env_var, "").strip()
+        if override:
+            return Path(override).expanduser()
+    return Path.home() / ".codex"
+
+
+def _is_codex_session_path(session_path: Path) -> bool:
+    """Return True if *session_path* points to an OpenAI Codex session file."""
+    path_str = str(session_path)
+    if ".codex" in path_str:
+        return True
+    if session_path.name.startswith("rollout-") and session_path.suffix == ".jsonl":
+        return True
+    try:
+        resolved = session_path.resolve()
+        codex_sessions = (_codex_home_dir() / "sessions").resolve()
+        resolved.relative_to(codex_sessions)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def _get_projects_dirs(projects_dir: Optional[Path] = None) -> list:
     """Return candidate session directories for all supported CLIs.
 
     Searches:
       - Claude Code: ~/.claude/projects/ + alternate config dirs + env override
-      - Codex: ~/.codex/sessions/
+      - Codex: $CODEX_HOME/sessions/ (or ~/.codex/sessions/)
       - Gemini: ~/.gemini/tmp/*/chats/
     """
     if projects_dir is not None:
@@ -128,9 +153,7 @@ def _get_projects_dirs(projects_dir: Optional[Path] = None) -> list:
     if gt.is_dir() and gt not in dirs:
         dirs.append(gt)
     # Codex -- sessions dir
-    codex_env = os.environ.get("LLM_RELAY_CODEX_HOME") or os.environ.get("CCPULSE_CODEX_HOME")
-    codex_base = Path(codex_env) if codex_env else Path.home() / ".codex"
-    codex_sessions = codex_base / "sessions"
+    codex_sessions = _codex_home_dir() / "sessions"
     if codex_sessions.is_dir() and codex_sessions not in dirs:
         dirs.append(codex_sessions)
     # Gemini -- tmp/*/chats dirs
@@ -195,6 +218,21 @@ def _extract_prompt_from_cc(lines: list) -> dict:
     return {"text": "", "timestamp": None}
 
 
+def _extract_codex_content_text(content) -> str:
+    """Extract plain text from Codex message content (str or list of parts)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, dict):
+                ptype = part.get("type")
+                if ptype in (None, "text", "input_text"):
+                    text = part.get("text", "")
+                    if isinstance(text, str) and _is_real_user_prompt(text):
+                        return text
+    return ""
+
+
 def _extract_prompt_from_codex(lines: list) -> dict:
     """Extract last user prompt from Codex JSONL lines."""
     for line in reversed(lines):
@@ -205,22 +243,30 @@ def _extract_prompt_from_codex(lines: list) -> dict:
             obj = json.loads(line)
         except (json.JSONDecodeError, ValueError):
             continue
-        # Codex format: type="user" or role="user"
         entry_type = obj.get("type", obj.get("role", ""))
-        if entry_type != "user":
-            continue
-        # Codex stores prompt in message.content or directly in content/text
-        msg = obj.get("message", obj)
-        text = ""
-        if isinstance(msg, dict):
-            text = _extract_text(msg.get("content", msg.get("text", "")))
-        if not text:
-            text = _extract_text(obj.get("content", obj.get("text", "")))
-        if _is_real_user_prompt(text):
-            return {
-                "text": text.strip()[:500],
-                "timestamp": obj.get("timestamp", obj.get("created_at")),
-            }
+        ts = obj.get("timestamp", obj.get("created_at"))
+        if entry_type == "user":
+            # Legacy Codex format: type="user" or role="user"
+            msg = obj.get("message", obj)
+            text = ""
+            if isinstance(msg, dict):
+                text = _extract_text(msg.get("content", msg.get("text", "")))
+            if not text:
+                text = _extract_text(obj.get("content", obj.get("text", "")))
+            if _is_real_user_prompt(text):
+                return {"text": text.strip()[:500], "timestamp": ts}
+        elif entry_type == "response_item":
+            payload = obj.get("payload")
+            if isinstance(payload, dict) and payload.get("role") == "user":
+                text = _extract_codex_content_text(payload.get("content"))
+                if _is_real_user_prompt(text):
+                    return {"text": text.strip()[:500], "timestamp": ts}
+        elif entry_type == "event_msg":
+            payload = obj.get("payload")
+            if isinstance(payload, dict) and payload.get("type") == "user_message":
+                text = payload.get("text", payload.get("message", ""))
+                if isinstance(text, str) and _is_real_user_prompt(text):
+                    return {"text": text.strip()[:500], "timestamp": ts}
     return {"text": "", "timestamp": None}
 
 
@@ -415,7 +461,7 @@ def get_last_user_prompt(session_id: str, projects_dir: Optional[Path] = None) -
 
     # Determine CLI type from path
     path_str = str(session_path)
-    if ".codex" in path_str:
+    if _is_codex_session_path(session_path):
         lines = _tail_lines(session_path)
         return _extract_prompt_from_codex(lines)
     elif ".gemini" in path_str:
@@ -671,6 +717,7 @@ def _parse_codex_session_raw(path: Path) -> dict:
     recent_contexts: list[int] = []
     cumul_unique = 0
     model_window = 0
+    rate_limits: Optional[dict] = None
     total_input_tokens = 0
     total_cached_tokens = 0
 
@@ -733,12 +780,14 @@ def _parse_codex_session_raw(path: Path) -> dict:
                         # Accumulate cumul from per-request last_token_usage
                         # instead of total_token_usage (which doesn't reset
                         # across Codex exit/restart within the same file).
-                        last_usage = payload.get("info", {}).get("last_token_usage", {})
+                        last_usage = (payload.get("info") or {}).get("last_token_usage") or {}
                         last_out = last_usage.get("output_tokens", 0)
                         if isinstance(last_out, (int, float)):
                             cumul_unique += current_ctx + int(last_out)
                     if metrics.get("model_window"):
                         model_window = metrics["model_window"]
+                    if metrics.get("rate_limits"):
+                        rate_limits = metrics["rate_limits"]
                     # Cache stats from total_token_usage
                     info = payload.get("info")
                     if isinstance(info, dict):
@@ -771,6 +820,7 @@ def _parse_codex_session_raw(path: Path) -> dict:
         "cumul_unique": cumul_unique,
         "model_window": model_window,
         "cache_hit_rate": cache_hit_rate,
+        "rate_limits": rate_limits,
     }
 
 
@@ -1079,10 +1129,14 @@ def discover_external_cli_sessions(
             model_window = info.get("model_window", 0)
 
             if provider.provider_id == "openai-codex":
-                display_ceiling = _codex_display_ceiling()
-                zones = _codex_compute_zone_bundle(current_ctx, peak_ctx)
-                official_context_window = _OPENAI_CODEX_OFFICIAL_CONTEXT_WINDOW
-                official_max_output = _OPENAI_CODEX_OFFICIAL_MAX_OUTPUT
+                display_ceiling = _codex_display_ceiling(model_window)
+                zones = _codex_compute_zone_bundle(
+                    current_ctx, peak_ctx, model_window=model_window,
+                )
+                official_context_window = (
+                    model_window if model_window > 0 else _OPENAI_CODEX_DEFAULT_CONTEXT_WINDOW
+                )
+                official_max_output = 0
             else:
                 display_ceiling = int(os.getenv("LLM_TOKEN_CEILING", "1000000"))
                 official_context_window = 0
@@ -1131,6 +1185,7 @@ def discover_external_cli_sessions(
                 "last_prompt": info["last_user_text"],
                 "last_prompt_ts": info["last_user_ts"],
                 "cache_hit_rate": info.get("cache_hit_rate"),
+                "rate_limits": info.get("rate_limits"),
                 "tty": _get_process_tty(cli_pid) if cli_pid else None,
                 "cc_pid": cli_pid,
                 "term_pid": None,

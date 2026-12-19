@@ -155,6 +155,37 @@ class TestExtractPromptCodex:
         result = _extract_prompt_from_codex([])
         assert result["text"] == ""
 
+    def test_response_item_user_message(self):
+        lines = [
+            json.dumps({
+                "timestamp": "2026-12-19T08:00:00Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "audit codex zones"}],
+                },
+            }),
+        ]
+        result = _extract_prompt_from_codex(lines)
+        assert result["text"] == "audit codex zones"
+        assert result["timestamp"] == "2026-12-19T08:00:00Z"
+
+    def test_event_msg_user_message(self):
+        lines = [
+            json.dumps({
+                "timestamp": "2026-12-19T08:01:00Z",
+                "type": "event_msg",
+                "payload": {
+                    "type": "user_message",
+                    "message": "check rate limits",
+                },
+            }),
+        ]
+        result = _extract_prompt_from_codex(lines)
+        assert result["text"] == "check rate limits"
+        assert result["timestamp"] == "2026-12-19T08:01:00Z"
+
 
 # ── Codex raw session parsing ──
 
@@ -227,6 +258,79 @@ class TestParseCodexSessionRaw:
         # cumul = sum of per-request (input + output) from last_token_usage
         assert result["cumul_unique"] == (1000 + 50) + (2500 + 100)
         assert result["model_window"] == 258400
+        assert result["rate_limits"] is None
+
+    def test_token_count_rate_limits_extracted(self, tmp_path):
+        from llm_relay.api._zones import _extract_codex_token_metrics
+
+        rate_limits = {
+            "primary": {"used_percent": 12.5, "window_minutes": 300, "resets_at": 1790000000},
+            "secondary": {"used_percent": 40.0, "window_minutes": 10080, "resets_at": 1790500000},
+            "credits": {"has_credits": False, "unlimited": False},
+            "plan_type": "pro",
+        }
+        session_file = tmp_path / "rollout-rate-limits.jsonl"
+        session_file.write_text(
+            "\n".join([
+                json.dumps({
+                    "timestamp": "2026-12-19T08:00:00Z",
+                    "type": "response_item",
+                    "payload": {"role": "user", "content": [{"text": "check quota"}]},
+                }),
+                json.dumps({
+                    "timestamp": "2026-12-19T08:00:01Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": None,
+                        "rate_limits": {"primary": {"used_percent": 5.0}},
+                    },
+                }),
+                json.dumps({
+                    "timestamp": "2026-12-19T08:00:02Z",
+                    "type": "event_msg",
+                    "payload": {
+                        "type": "token_count",
+                        "info": {
+                            "total_token_usage": {
+                                "input_tokens": 2000,
+                                "cached_input_tokens": 500,
+                                "output_tokens": 100,
+                                "total_tokens": 2100,
+                            },
+                            "last_token_usage": {
+                                "input_tokens": 2000,
+                                "cached_input_tokens": 500,
+                                "output_tokens": 100,
+                                "total_tokens": 2100,
+                            },
+                            "model_context_window": 272000,
+                        },
+                        "rate_limits": rate_limits,
+                    },
+                }),
+            ]) + "\n"
+        )
+
+        # Direct extractor handles info=None with rate_limits
+        null_info_metrics = _extract_codex_token_metrics(
+            {"type": "token_count", "info": None, "rate_limits": {"primary": {"used_percent": 5.0}}},
+            [],
+        )
+        assert null_info_metrics == {"rate_limits": {"primary": {"used_percent": 5.0}}}
+
+        # Direct extractor omits rate_limits when absent (non-breaking optional field)
+        no_rl_metrics = _extract_codex_token_metrics(
+            {"type": "token_count", "info": {"model_context_window": 272000}},
+            [],
+        )
+        assert "rate_limits" not in no_rl_metrics
+        assert no_rl_metrics["model_window"] == 272000
+
+        # Raw session parser exposes latest rate_limits
+        result = _parse_codex_session_raw(session_file)
+        assert result["model_window"] == 272000
+        assert result["rate_limits"] == rate_limits
 
 
 # ── Gemini prompt extraction ──
@@ -303,6 +407,58 @@ class TestGetLastUserPrompt:
         )
         # Direct file match — since codex_dir path contains .codex
         assert result["text"] == "Codex prompt"
+
+    def test_codex_non_dot_rollout_session_file(self, tmp_path, monkeypatch):
+        """Custom non-dot CODEX_HOME rollout-*.jsonl paths must be recognized as Codex."""
+        monkeypatch.delenv("LLM_RELAY_CODEX_HOME", raising=False)
+        monkeypatch.delenv("CCPULSE_CODEX_HOME", raising=False)
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+
+        codex_dir = tmp_path / "isolated_codex" / "sessions" / "2026" / "12" / "19"
+        codex_dir.mkdir(parents=True)
+        session_file = codex_dir / "rollout-2026-12-19T08-00-00-abc.jsonl"
+        session_file.write_text(
+            json.dumps({
+                "timestamp": "2026-12-19T08:00:00Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Non-dot rollout prompt"}],
+                },
+            }) + "\n",
+        )
+        result = get_last_user_prompt(
+            "rollout-2026-12-19T08-00-00-abc",
+            projects_dir=tmp_path / "isolated_codex" / "sessions",
+        )
+        assert result["text"] == "Non-dot rollout prompt"
+        assert result["timestamp"] == "2026-12-19T08:00:00Z"
+
+    def test_codex_home_env_discovery_for_prompt(self, tmp_path, monkeypatch):
+        """get_last_user_prompt discovers sessions via CODEX_HOME without projects_dir."""
+        codex_home = tmp_path / "my_codex_home"
+        day_dir = codex_home / "sessions" / "2026" / "12" / "19"
+        day_dir.mkdir(parents=True)
+        session_file = day_dir / "rollout-2026-12-19T09-00-00-env.jsonl"
+        session_file.write_text(
+            json.dumps({
+                "type": "user",
+                "timestamp": "2026-12-19T09:00:00Z",
+                "message": {"content": "Prompt via CODEX_HOME"},
+            }) + "\n",
+        )
+
+        monkeypatch.delenv("LLM_RELAY_CODEX_HOME", raising=False)
+        monkeypatch.delenv("CCPULSE_CODEX_HOME", raising=False)
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+        # Isolate from user's real ~/.claude / ~/.gemini dirs
+        monkeypatch.setenv("LLM_RELAY_CLAUDE_PROJECTS_DIR", str(tmp_path / "no_claude"))
+        monkeypatch.setenv("LLM_RELAY_GEMINI_HOME", str(tmp_path / "no_gemini"))
+        monkeypatch.setattr("llm_relay.api.display.find_projects_dir", lambda: tmp_path / "no_stock")
+
+        result = get_last_user_prompt("rollout-2026-12-19T09-00-00-env")
+        assert result["text"] == "Prompt via CODEX_HOME"
 
     def test_nonexistent_session(self, tmp_path):
         result = get_last_user_prompt("nonexistent-id", projects_dir=tmp_path)
@@ -554,23 +710,27 @@ class TestDiscoverExternalAliveFilter:
         assert results[0]["zone_a"] == "green"
         assert results[0]["zone_b"] == "green"
 
-    def test_codex_default_ceiling_is_official_400k(self, tmp_path, monkeypatch):
-        """Without env overrides, display & zone ceilings default to Official 400K."""
+    def test_codex_default_ceiling_is_272k_when_model_window_absent(self, tmp_path, monkeypatch):
+        """Without env overrides or model_context_window, display & zone ceilings default to 272K."""
         import llm_relay.api.display as disp
 
         codex_jsonl = (
-            '{"type":"response_item","timestamp":"2026-04-16T13:00:00Z",'
+            '{"type":"response_item","timestamp":"2026-12-19T08:00:00Z",'
             '"payload":{"role":"user","content":[{"text":"hi"}]}}\n'
-            '{"type":"event_msg","timestamp":"2026-04-16T13:00:01Z","payload":{"type":"token_count","info":'
-            '{"total_token_usage":{"input_tokens":300000,"cached_input_tokens":250000,"output_tokens":5000,"total_tokens":305000},'
-            '"last_token_usage":{"input_tokens":80000,"cached_input_tokens":75000,"output_tokens":120,"total_tokens":80120},'
-            '"model_context_window":258400}}}\n'
+            '{"type":"event_msg","timestamp":"2026-12-19T08:00:01Z","payload":{"type":"token_count","info":'
+            '{"total_token_usage":{"input_tokens":300000,"cached_input_tokens":250000,"output_tokens":5000,'
+            '"total_tokens":305000},'
+            '"last_token_usage":{"input_tokens":80000,"cached_input_tokens":75000,"output_tokens":120,'
+            '"total_tokens":80120}}}}\n'
         )
         sf = self._make_session_file(tmp_path, "rollout-default.jsonl", codex_jsonl)
         provider = self._make_provider("openai-codex", [sf])
-        # Do NOT set CODEX_TOKEN_DISPLAY_CEILING or CODEX_TOKEN_ZONE_CEILING
         monkeypatch.delenv("CODEX_TOKEN_DISPLAY_CEILING", raising=False)
         monkeypatch.delenv("CODEX_TOKEN_ZONE_CEILING", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_YELLOW", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_ORANGE", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_RED", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_HARD", raising=False)
         monkeypatch.setattr(
             disp, "_collect_open_session_path_pids",
             lambda *a, **kw: {str(sf.path.resolve()): 12345},
@@ -581,34 +741,37 @@ class TestDiscoverExternalAliveFilter:
 
         results = disp.discover_external_cli_sessions(window_hours=24)
         assert len(results) == 1
-        # Display ceiling = Official 400K (not 684K)
-        assert results[0]["ceiling"] == 400000
-        # current_ctx=80K → 20% of 400K → green for both zones
+        assert results[0]["ceiling"] == 272000
+        assert results[0]["official_context_window"] == 272000
+        assert results[0]["model_window"] == 0
+        # current_ctx=80K -> 29% of 272K -> green for both zones
         assert results[0]["zone"] == "green"
         assert results[0]["zone_a"] == "green"
         assert results[0]["zone_b"] == "green"
-        # model_window is still passed through as metadata
-        assert results[0]["model_window"] == 258400
 
-    def test_codex_zone_b_independent_of_model_window(self, tmp_path, monkeypatch):
-        """Zone B must use the official ceiling, not the model_context_window."""
+    def test_codex_dynamic_model_window_258k(self, tmp_path, monkeypatch):
+        """Zone ceiling and thresholds dynamically track model_context_window (258.4K)."""
         import llm_relay.api.display as disp
 
-        # current_ctx=206K, model_window=258K
-        # Old behavior: 206/258 = 80% → orange (wrong)
-        # New behavior: 206/400 = 52% → yellow (correct)
+        # current_ctx=206K, model_window=258.4K -> 79.7% -> orange (both Zone A and Zone B)
         codex_jsonl = (
-            '{"type":"response_item","timestamp":"2026-04-16T13:00:00Z",'
+            '{"type":"response_item","timestamp":"2026-12-19T08:00:00Z",'
             '"payload":{"role":"user","content":[{"text":"check"}]}}\n'
-            '{"type":"event_msg","timestamp":"2026-04-16T13:00:01Z","payload":{"type":"token_count","info":'
-            '{"total_token_usage":{"input_tokens":600000,"cached_input_tokens":400000,"output_tokens":8000,"total_tokens":608000},'
-            '"last_token_usage":{"input_tokens":206000,"cached_input_tokens":180000,"output_tokens":500,"total_tokens":206500},'
+            '{"type":"event_msg","timestamp":"2026-12-19T08:00:01Z","payload":{"type":"token_count","info":'
+            '{"total_token_usage":{"input_tokens":600000,"cached_input_tokens":400000,"output_tokens":8000,'
+            '"total_tokens":608000},'
+            '"last_token_usage":{"input_tokens":206000,"cached_input_tokens":180000,"output_tokens":500,'
+            '"total_tokens":206500},'
             '"model_context_window":258400}}}\n'
         )
-        sf = self._make_session_file(tmp_path, "rollout-206k.jsonl", codex_jsonl)
+        sf = self._make_session_file(tmp_path, "rollout-258k.jsonl", codex_jsonl)
         provider = self._make_provider("openai-codex", [sf])
         monkeypatch.delenv("CODEX_TOKEN_DISPLAY_CEILING", raising=False)
         monkeypatch.delenv("CODEX_TOKEN_ZONE_CEILING", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_YELLOW", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_ORANGE", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_RED", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_HARD", raising=False)
         monkeypatch.setattr(
             disp, "_collect_open_session_path_pids",
             lambda *a, **kw: {str(sf.path.resolve()): 12345},
@@ -619,15 +782,86 @@ class TestDiscoverExternalAliveFilter:
 
         results = disp.discover_external_cli_sessions(window_hours=24)
         assert len(results) == 1
+        assert results[0]["ceiling"] == 258400
+        assert results[0]["model_window"] == 258400
         assert results[0]["current_ctx"] == 206000
-        # Zone A: 206K >= 200K (yellow) — recalibrated threshold
-        assert results[0]["zone_a"] == "yellow"
-        # Zone B: 206K / 400K = 51.5% → yellow (>= 50%)
-        assert results[0]["zone_b"] == "yellow"
-        assert results[0]["zone"] == "yellow"
+        # 206K / 258.4K = 79.7% -> orange (>= 70%, < 90%)
+        assert results[0]["zone_a"] == "orange"
+        assert results[0]["zone_b"] == "orange"
+        assert results[0]["zone"] == "orange"
+
+    def test_codex_dynamic_model_window_872k_avoids_false_red(self, tmp_path, monkeypatch):
+        """An 872K session at 245K tokens must stay green (not falsely trigger red at 245K)."""
+        import llm_relay.api.display as disp
+
+        rate_limits = {
+            "primary": {"used_percent": 15.0, "window_minutes": 300, "resets_at": 1790000000},
+            "secondary": {"used_percent": 32.0, "window_minutes": 10080, "resets_at": 1790500000},
+        }
+        codex_jsonl = (
+            json.dumps({
+                "type": "response_item",
+                "timestamp": "2026-12-19T08:00:00Z",
+                "payload": {"role": "user", "content": [{"text": "large window"}]},
+            }) + "\n"
+            + json.dumps({
+                "type": "event_msg",
+                "timestamp": "2026-12-19T08:00:01Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "total_token_usage": {
+                            "input_tokens": 245000,
+                            "cached_input_tokens": 200000,
+                            "output_tokens": 500,
+                            "total_tokens": 245500,
+                        },
+                        "last_token_usage": {
+                            "input_tokens": 245000,
+                            "cached_input_tokens": 200000,
+                            "output_tokens": 500,
+                            "total_tokens": 245500,
+                        },
+                        "model_context_window": 872000,
+                    },
+                    "rate_limits": rate_limits,
+                },
+            }) + "\n"
+        )
+        sf = self._make_session_file(tmp_path, "rollout-872k.jsonl", codex_jsonl)
+        provider = self._make_provider("openai-codex", [sf])
+        monkeypatch.delenv("CODEX_TOKEN_DISPLAY_CEILING", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_ZONE_CEILING", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_YELLOW", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_ORANGE", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_RED", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_A_HARD", raising=False)
+        monkeypatch.setattr(
+            disp, "_collect_open_session_path_pids",
+            lambda *a, **kw: {str(sf.path.resolve()): 12345},
+        )
+        monkeypatch.setattr(
+            "llm_relay.providers.get_all_providers", lambda: [provider], raising=False,
+        )
+
+        results = disp.discover_external_cli_sessions(window_hours=24)
+        assert len(results) == 1
+        assert results[0]["ceiling"] == 872000
+        assert results[0]["model_window"] == 872000
+        assert results[0]["current_ctx"] == 245000
+        assert results[0]["zone_a"] == "green"
+        assert results[0]["zone_b"] == "green"
+        assert results[0]["zone"] == "green"
+        assert results[0]["rate_limits"] == rate_limits
+
+        # At 90% of 872K (784,800), both Zone A and Zone B trigger red
+        bundle_red = disp._codex_compute_zone_bundle(784800, 784800, model_window=872000)
+        assert bundle_red["zone_a"] == "red"
+        assert bundle_red["zone_b"] == "red"
+        assert bundle_red["zone"] == "red"
 
     def test_codex_zone_a_boundary_transitions(self, monkeypatch):
-        """Zone A thresholds: 200K/280K/360K/400K."""
+        """Zone A defaults scale to 50/70/90/100% of ceiling (272K fallback: 136K/190.4K/244.8K/272K)."""
         import llm_relay.api.display as disp
 
         monkeypatch.delenv("CODEX_TOKEN_A_YELLOW", raising=False)
@@ -635,22 +869,55 @@ class TestDiscoverExternalAliveFilter:
         monkeypatch.delenv("CODEX_TOKEN_A_RED", raising=False)
         monkeypatch.delenv("CODEX_TOKEN_A_HARD", raising=False)
 
-        # Below yellow
-        assert disp._codex_classify_absolute(199999)[0] == "green"
-        # Exactly at yellow
-        assert disp._codex_classify_absolute(200000)[0] == "yellow"
-        # Below orange
-        assert disp._codex_classify_absolute(279999)[0] == "yellow"
-        # Exactly at orange
-        assert disp._codex_classify_absolute(280000)[0] == "orange"
-        # Below red
-        assert disp._codex_classify_absolute(359999)[0] == "orange"
-        # Exactly at red
-        assert disp._codex_classify_absolute(360000)[0] == "red"
-        # Below hard
-        assert disp._codex_classify_absolute(399999)[0] == "red"
-        # Exactly at hard
-        assert disp._codex_classify_absolute(400000)[0] == "hard"
+        # Default 272K fallback
+        assert disp._codex_classify_absolute(135999)[0] == "green"
+        assert disp._codex_classify_absolute(136000)[0] == "yellow"
+        assert disp._codex_classify_absolute(190399)[0] == "yellow"
+        assert disp._codex_classify_absolute(190400)[0] == "orange"
+        assert disp._codex_classify_absolute(244799)[0] == "orange"
+        assert disp._codex_classify_absolute(244800)[0] == "red"
+        assert disp._codex_classify_absolute(271999)[0] == "red"
+        assert disp._codex_classify_absolute(272000)[0] == "hard"
+
+        # Proportional 258,400 ceiling: 129,200 / 180,880 / 232,560 / 258,400
+        assert disp._codex_classify_absolute(129199, ceiling=258400)[0] == "green"
+        assert disp._codex_classify_absolute(129200, ceiling=258400)[0] == "yellow"
+        assert disp._codex_classify_absolute(180880, ceiling=258400)[0] == "orange"
+        assert disp._codex_classify_absolute(232560, ceiling=258400)[0] == "red"
+        assert disp._codex_classify_absolute(258400, ceiling=258400)[0] == "hard"
+
+        # Proportional 872,000 ceiling: 436,000 / 610,400 / 784,800 / 872,000
+        assert disp._codex_classify_absolute(245000, ceiling=872000)[0] == "green"
+        assert disp._codex_classify_absolute(436000, ceiling=872000)[0] == "yellow"
+        assert disp._codex_classify_absolute(610400, ceiling=872000)[0] == "orange"
+        assert disp._codex_classify_absolute(784800, ceiling=872000)[0] == "red"
+        assert disp._codex_classify_absolute(872000, ceiling=872000)[0] == "hard"
+
+        # Explicit CODEX_TOKEN_A_* env vars override proportional defaults
+        monkeypatch.setenv("CODEX_TOKEN_A_RED", "200000")
+        assert disp._codex_classify_absolute(200000, ceiling=872000)[0] == "red"
+
+    def test_codex_ceiling_precedence(self, monkeypatch):
+        """Env override > positive model_window > 272K default."""
+        import llm_relay.api.display as disp
+
+        monkeypatch.delenv("CODEX_TOKEN_DISPLAY_CEILING", raising=False)
+        monkeypatch.delenv("CODEX_TOKEN_ZONE_CEILING", raising=False)
+
+        assert disp._codex_display_ceiling() == 272000
+        assert disp._codex_display_ceiling(0) == 272000
+        assert disp._codex_display_ceiling(-100) == 272000
+        assert disp._codex_display_ceiling(258400) == 258400
+        assert disp._codex_display_ceiling(872000) == 872000
+
+        assert disp._codex_zone_ceiling() == 272000
+        assert disp._codex_zone_ceiling(0) == 272000
+        assert disp._codex_zone_ceiling(872000) == 872000
+
+        monkeypatch.setenv("CODEX_TOKEN_DISPLAY_CEILING", "300000")
+        monkeypatch.setenv("CODEX_TOKEN_ZONE_CEILING", "320000")
+        assert disp._codex_display_ceiling(872000) == 300000
+        assert disp._codex_zone_ceiling(872000) == 320000
 
     def test_codex_zone_b_message_shows_actual_ratio(self, monkeypatch):
         """Zone B messages must show the actual current ratio, not a fixed label."""
@@ -658,20 +925,81 @@ class TestDiscoverExternalAliveFilter:
 
         monkeypatch.delenv("CODEX_TOKEN_ZONE_CEILING", raising=False)
 
-        ceiling = 400000
-        tokens = 206000  # 51.5%
+        ceiling = 272000
+        tokens = 150000  # 55.1%
         result = disp._codex_classify_ratio(tokens, ceiling)
         assert result[0] == "yellow"
         msg = result[3]
-        # Message should contain "51%" (actual ratio) and "206K/400K"
-        assert "51%" in msg
-        assert "206K" in msg
-        assert "400K" in msg
+        assert "55%" in msg
+        assert "150K" in msg
+        assert "272K" in msg
 
         # 75% test
-        tokens_orange = 300000  # 75%
+        tokens_orange = 204000  # 75%
         result_orange = disp._codex_classify_ratio(tokens_orange, ceiling)
         assert result_orange[0] == "orange"
         msg_orange = result_orange[3]
         assert "75%" in msg_orange
-        assert "300K" in msg_orange
+        assert "204K" in msg_orange
+
+
+# ── CODEX_HOME discovery ──
+
+
+class TestCodexHomeDiscovery:
+    def test_find_codex_home_precedence(self, tmp_path, monkeypatch):
+        from pathlib import Path
+
+        from llm_relay.providers.openai_codex import _find_codex_home
+
+        p_relay = tmp_path / "relay_codex"
+        p_ccpulse = tmp_path / "ccpulse_codex"
+        p_codex = tmp_path / "std_codex"
+
+        monkeypatch.delenv("LLM_RELAY_CODEX_HOME", raising=False)
+        monkeypatch.delenv("CCPULSE_CODEX_HOME", raising=False)
+        monkeypatch.delenv("CODEX_HOME", raising=False)
+        assert _find_codex_home() == Path.home() / ".codex"
+
+        monkeypatch.setenv("CODEX_HOME", str(p_codex))
+        assert _find_codex_home() == p_codex
+
+        monkeypatch.setenv("CCPULSE_CODEX_HOME", str(p_ccpulse))
+        assert _find_codex_home() == p_ccpulse
+
+        monkeypatch.setenv("LLM_RELAY_CODEX_HOME", str(p_relay))
+        assert _find_codex_home() == p_relay
+
+    def test_provider_discovers_sessions_under_codex_home(self, tmp_path, monkeypatch):
+        from llm_relay.providers.openai_codex import OpenAICodexProvider
+
+        codex_home = tmp_path / "custom_codex_home"
+        day_dir = codex_home / "sessions" / "2026" / "12" / "19"
+        day_dir.mkdir(parents=True)
+        rollout = day_dir / "rollout-2026-12-19T08-00-00-test.jsonl"
+        rollout.write_text('{"type":"user","content":"hello"}\n')
+
+        monkeypatch.delenv("LLM_RELAY_CODEX_HOME", raising=False)
+        monkeypatch.delenv("CCPULSE_CODEX_HOME", raising=False)
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+        provider = OpenAICodexProvider()
+        assert provider.detect() is True
+        found = provider.discover_sessions()
+        assert len(found) == 1
+        assert found[0].path == rollout
+        assert found[0].session_id == "rollout-2026-12-19T08-00-00-test"
+
+    def test_display_get_projects_dirs_honors_codex_home(self, tmp_path, monkeypatch):
+        from llm_relay.api.display import _get_projects_dirs
+
+        codex_home = tmp_path / "env_codex_home"
+        codex_sessions = codex_home / "sessions"
+        codex_sessions.mkdir(parents=True)
+
+        monkeypatch.delenv("LLM_RELAY_CODEX_HOME", raising=False)
+        monkeypatch.delenv("CCPULSE_CODEX_HOME", raising=False)
+        monkeypatch.setenv("CODEX_HOME", str(codex_home))
+
+        dirs = _get_projects_dirs()
+        assert codex_sessions in dirs

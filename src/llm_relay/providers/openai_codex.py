@@ -13,9 +13,10 @@ from llm_relay.providers.base import ProviderAdapter
 
 
 def _find_codex_home() -> Path:
-    override = os.environ.get("LLM_RELAY_CODEX_HOME") or os.environ.get("CCPULSE_CODEX_HOME")
-    if override:
-        return Path(override)
+    for env_var in ("LLM_RELAY_CODEX_HOME", "CCPULSE_CODEX_HOME", "CODEX_HOME"):
+        override = os.environ.get(env_var, "").strip()
+        if override:
+            return Path(override).expanduser()
     return Path.home() / ".codex"
 
 
