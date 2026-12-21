@@ -1,5 +1,7 @@
 # llm-relay
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 LLM 사용 통합 관리 — API 프록시 + 세션 진단 + 멀티 CLI 오케스트레이션
 
 [English](README.md) | [llms.txt](llms.txt)
@@ -150,8 +152,8 @@ llm-relay connect   # Claude Code 프록시 자동 설정
 
 ## 라이선스
 
-MIT
+[MITNC-1.0](LICENSE) (MIT + No Claude)
 
 ## 생태계
 
-[QuartzUnit](https://github.com/QuartzUnit) 오픈소스 생태계의 일부입니다.
+[QuartzUnit](https://github.com/QuartzUnit) 생태계의 일부입니다.

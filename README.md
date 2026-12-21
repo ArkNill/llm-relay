@@ -1,5 +1,7 @@
 # llm-relay
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Unified LLM usage management — API proxy, session diagnostics, multi-CLI orchestration.
 
 [한국어](README.ko.md) | [llms.txt](llms.txt)
@@ -200,8 +202,8 @@ Exit code is 0 on pass/warn, 1 on fail.
 
 ## License
 
-MIT
+[MITNC-1.0](LICENSE) (MIT + No Claude)
 
 ## Ecosystem
 
-Part of the [QuartzUnit](https://github.com/QuartzUnit) open-source ecosystem.
+Part of the [QuartzUnit](https://github.com/QuartzUnit) ecosystem.
