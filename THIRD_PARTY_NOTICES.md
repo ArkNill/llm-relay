@@ -1,6 +1,6 @@
 # Third-party notices
 
-llm-relay is released under the MIT License (see `LICENSE`). The components
+llm-relay is released under the MITNC-1.0 License (`LicenseRef-MITNC-1.0`; see `LICENSE`). The components
 below were adapted from other open-source projects and are redistributed under
 their original terms, reproduced here in full as those terms require.
 
