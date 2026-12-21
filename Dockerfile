@@ -2,24 +2,16 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-# Install build deps
-RUN pip install --no-cache-dir hatchling
-
 # tokpress is an optional compression layer the proxy will use if it can
 # import it at runtime (see src/llm_relay/proxy/proxy.py -- ImportError
 # is caught and the feature simply stays disabled). Its sources live
 # outside this repository, so the Docker image ships without it; nothing
 # else in the proxy depends on it.
 
-# Install llm-relay dependencies
-COPY pyproject.toml README.md ./
-RUN pip install --no-cache-dir ".[proxy,pg]"
-
-# Copy source
+# Resolve the build backend from pyproject.toml and build once with all notices.
+COPY pyproject.toml README.md LICENSE THIRD_PARTY_NOTICES.md ./
 COPY src/ src/
-
-# Install llm-relay
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir ".[proxy,pg]"
 
 # Data directory for SQLite DB
 RUN mkdir -p /data
